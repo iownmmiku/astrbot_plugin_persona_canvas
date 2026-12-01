@@ -44,11 +44,12 @@ from .moderation import Moderation
 from .page_api import CanvasPageApi, image_data_url_async
 from .providers.base import ProviderCapabilities, ProviderError, provider_from_config
 from .reply_images import ReplyImages
-from .storage import Storage
+from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.19"
+VERSION = "0.5.20"
+SESSION_LIST_LIMIT = 50
 INTENT_MODES = {"persona": "persona_selfie", "scene": "scene", "edit": "image_edit"}
 
 
@@ -289,6 +290,8 @@ class PersonaCanvasPlugin(Star):
         self._tasks = set()
         self._requests = set()
         self._job_tasks = {}
+        # Last status signature written as each job's photo note.
+        self._noted = {}
         # Locks are keyed per session/job; unused ones are dropped automatically.
         self._session_locks = weakref.WeakValueDictionary()
         self._slots = asyncio.Condition()
@@ -334,36 +337,45 @@ class PersonaCanvasPlugin(Star):
 
         task.add_done_callback(release)
 
-    def _trace_job(self, job_id, stage, status="ok", detail=""):
-        job = self.storage.job(job_id)
-        trace = (job.get("trace") or []) + [
-            {"at": time.time(), "stage": stage, "status": status, "detail": self._error(detail)[:1000]}
-        ]
-        return self.storage.update_job(job_id, {"trace": trace[-30:]})
+    def _trace_entry(self, stage, status="ok", detail=""):
+        return {"at": time.time(), "stage": stage, "status": status, "detail": self._error(detail)[:1000]}
+
+    def _trace_job(self, job_id, stage, status="ok", detail="", patch=None):
+        """Append one trace entry, together with ``patch``, in a single write."""
+        return self.storage.update_job(job_id, patch or {}, trace=[self._trace_entry(stage, status, detail)])
 
     def _photo_note(self, job):
-        if job.get("session_key"):
-            self.storage.record_action(
-                {
-                    "kind": "photo",
-                    "job_id": job["id"],
-                    "session_key": job["session_key"],
-                    "persona_id": job.get("persona_id"),
-                    "umo": job.get("umo"),
-                    "status": job["status"],
-                    "summary": job.get("request_prompt") or job.get("raw", ""),
-                    "visual_state": {**job.get("persona_snapshot", {}).get("state", {}), **job.get("state_patch", {})}
-                    if job.get("mode") == "persona"
-                    else {},
-                    "requirements": job.get("requirements", {}),
-                    "request_basis": job.get("request_basis", {}),
-                    "request_summary": job.get("request_summary", {}),
-                    "mode": job.get("mode"),
-                    "error": job.get("error", ""),
-                    "trace": job.get("trace", []),
-                },
-                "photo:" + job["id"],
-            )
+        if not job.get("session_key"):
+            return
+        # Notes feed the model's photo records. Skip rewrites that change none
+        # of its status fields; the job itself always keeps the full trace.
+        signature = (job["status"], job.get("phase", ""), job.get("error", ""), job.get("notification_state", ""))
+        if self._noted.get(job["id"]) == signature:
+            return
+        self._noted[job["id"]] = signature
+        while len(self._noted) > 512:
+            self._noted.pop(next(iter(self._noted)))
+        self.storage.record_action(
+            {
+                "kind": "photo",
+                "job_id": job["id"],
+                "session_key": job["session_key"],
+                "persona_id": job.get("persona_id"),
+                "umo": job.get("umo"),
+                "status": job["status"],
+                "summary": job.get("request_prompt") or job.get("raw", ""),
+                "visual_state": {**job.get("persona_snapshot", {}).get("state", {}), **job.get("state_patch", {})}
+                if job.get("mode") == "persona"
+                else {},
+                "requirements": job.get("requirements", {}),
+                "request_basis": job.get("request_basis", {}),
+                "request_summary": job.get("request_summary", {}),
+                "mode": job.get("mode"),
+                "error": job.get("error", ""),
+                "trace": job.get("trace", []),
+            },
+            "photo:" + job["id"],
+        )
 
     def _fail_job(self, job_id, exc, stage=""):
         current = self.storage.job(job_id) or {}
@@ -372,11 +384,14 @@ class PersonaCanvasPlugin(Star):
         if current.get("status") in {"failed", "cancelled", "uncertain", "delivery_failed"}:
             return current
         error = self._error(exc)
-        stage = stage or current.get("preparation_stage") or "request"
-        self.storage.update_job(job_id, {"status": "failed", "phase": "failed", "error": error, "failure_stage": stage})
+        stage = stage or getattr(exc, "preparation_stage", "") or current.get("preparation_stage") or "request"
         # The error may be sent to the chat; the upstream detail stays in the trace.
         failed = self._trace_job(
-            job_id, stage, "failed", self._error_detail(exc) if getattr(exc, "detail", "") else error
+            job_id,
+            stage,
+            "failed",
+            self._error_detail(exc) if getattr(exc, "detail", "") else error,
+            patch={"status": "failed", "phase": "failed", "error": error, "failure_stage": stage},
         )
         self._photo_note(failed)
         self.storage.append_history(
@@ -440,20 +455,28 @@ class PersonaCanvasPlugin(Star):
                 if webchat and accepted is not False:
                     state, error = "uncertain", "WebChat 会话发送调用已完成，但未提供通知投递或历史保存确认"
         except asyncio.CancelledError:
-            self.storage.update_job(
-                current["id"], {"notification_state": "uncertain", "notification_error": "通知发送被停止，结果不确定"}
+            self._photo_note(
+                self._trace_job(
+                    current["id"],
+                    "notification",
+                    "uncertain",
+                    "通知发送被停止，结果不确定",
+                    patch={"notification_state": "uncertain", "notification_error": "通知发送被停止，结果不确定"},
+                )
             )
-            self._photo_note(self._trace_job(current["id"], "notification", "uncertain", "通知发送被停止，结果不确定"))
             raise
         except Exception as exc:
             # The platform may have accepted the message before a transport error.
             # Retain ambiguity instead of sending a duplicate via another channel.
             state, error = "uncertain", self._error(exc)
-        updated = self.storage.update_job(current["id"], {"notification_state": state, "notification_error": error})
-        safe_error = updated.get("notification_error", "")
         updated = self._trace_job(
-            current["id"], "notification", state, safe_error or "失败通知发送调用已完成，终端送达未知"
+            current["id"],
+            "notification",
+            state,
+            error or "失败通知发送调用已完成，终端送达未知",
+            patch={"notification_state": state, "notification_error": error},
         )
+        safe_error = updated.get("notification_error", "")
         self._photo_note(updated)
         if state != "accepted":
             logger.warning(
@@ -510,10 +533,13 @@ class PersonaCanvasPlugin(Star):
             raise ValueError("任务不存在")
         if job["status"] not in CANCELLABLE_JOB_STATUSES:
             raise ValueError("任务已结束或已经开始发送，无法撤回；发送结果不确定时请检查聊天记录")
-        job = self.storage.update_job(
-            job_id, {"status": "cancelled", "cancel_requested": True, "error": "用户已撤回本次拍摄，不再发送照片"}
+        job = self._trace_job(
+            job_id,
+            "cancel",
+            "cancelled",
+            "用户撤回；停止等待与发送，上游已受理任务可能仍计费",
+            patch={"status": "cancelled", "cancel_requested": True, "error": "用户已撤回本次拍摄，不再发送照片"},
         )
-        job = self._trace_job(job_id, "cancel", "cancelled", "用户撤回；停止等待与发送，上游已受理任务可能仍计费")
         self._photo_note(job)
         task = self._job_tasks.get(job_id)
         if task and not task.done() and task is not asyncio.current_task():
@@ -617,6 +643,9 @@ class PersonaCanvasPlugin(Star):
         # Retention also covers new generations; it no longer runs after each one.
         while not self._closing:
             try:
+                # Targets are an in-memory list shared with observers: prune here,
+                # on the event loop, not in the worker thread.
+                self.storage.prune_targets(TARGET_MAX_IDLE_SEC)
                 limit = int(self.storage.settings["generation"].get("max_history", 100))
                 await asyncio.to_thread(self.storage.maintenance, limit)
                 await asyncio.to_thread(self.storage.cleanup_assets, grace_sec=3600)
@@ -826,7 +855,8 @@ class PersonaCanvasPlugin(Star):
             len(prepared["reference_names"]),
             fields.get("reference_source", ""),
         )
-        job = self.storage.create_job(
+        webchat = self._is_webchat(env["umo"], event=event, job=previous)
+        return self.storage.create_job(
             {
                 "status": "queued",
                 "phase": "local_queued",
@@ -837,11 +867,9 @@ class PersonaCanvasPlugin(Star):
                 "session_key": env["key"],
                 "persona_id": env["persona"]["id"],
                 **fields,
+                **({"delivery_platform": "webchat"} if webchat else {}),
             }
         )
-        if self._is_webchat(env["umo"], event=event, job=previous):
-            job = self.storage.update_job(job["id"], {"delivery_platform": "webchat"})
-        return job
 
     def _bind_pending(self, env, job_id, pending):
         """Attach a job to agreed conditions once; return the existing job ID if taken."""
@@ -851,8 +879,8 @@ class PersonaCanvasPlugin(Star):
                 job_id, {"status": "cancelled", "error": "相同条件已有生成任务", "duplicate_of": claim["job_id"]}
             )
             return claim["job_id"]
+        # The claim already recorded confirmed_request_id on the job.
         env["session"] = claim["session"]
-        self.storage.update_job(job_id, {"confirmed_request_id": pending["request_id"]})
         return ""
 
     async def _run_job(self, job_id, work, *, event=None):
@@ -1645,7 +1673,17 @@ class PersonaCanvasPlugin(Star):
                 summary[name] = redact_text(self.storage, value, limit=None, patterns=False)
         return summary
 
-    async def _prepare_generation(
+    async def _prepare_generation(self, *args, **kwargs):
+        """See _prepare_generation_steps. A failure carries the step it stopped
+        at as ``preparation_stage``, without writing each step to the job."""
+        stage = {"name": "request"}
+        try:
+            return await self._prepare_generation_steps(*args, stage=stage, **kwargs)
+        except Exception as exc:
+            exc.preparation_stage = stage["name"]
+            raise
+
+    async def _prepare_generation_steps(
         self,
         env,
         prompt,
@@ -1662,6 +1700,7 @@ class PersonaCanvasPlugin(Star):
         reference_source="",
         explicit_retry=False,
         aspect_ratio="",
+        stage=None,
     ):
         """Local-only preparation, shared by admission and background dispatch.
 
@@ -1669,6 +1708,7 @@ class PersonaCanvasPlugin(Star):
         and verifying them runs in worker threads, so the result has
         ``awaited=True`` and callers must re-check mutable conditions.
         """
+        stage = {} if stage is None else stage
         if job_id and (self.storage.job(job_id) or {}).get("cancel_requested"):
             raise asyncio.CancelledError()
         if mode not in {"persona", "scene", "edit"} or not str(prompt).strip():
@@ -1737,8 +1777,7 @@ class PersonaCanvasPlugin(Star):
                 },
             )
         self.moderation.check_content(raw + "\n" + positive)
-        if job_id:
-            self.storage.update_job(job_id, {"preparation_stage": "provider"})
+        stage["name"] = "provider"
         provider = self._provider(provider_name)
         explicit_retry = explicit_retry or bool(job_id and (self.storage.job(job_id) or {}).get("retry_of"))
         if (
@@ -1772,8 +1811,7 @@ class PersonaCanvasPlugin(Star):
         reference_source = reference_source or (
             "explicit_reference" if reference_asset else "persona" if reference_names and mode == "persona" else "none"
         )
-        if job_id:
-            self.storage.update_job(job_id, {"preparation_stage": "reference"})
+        stage["name"] = "reference"
         if mode == "edit" and not reference_name:
             raise ValueError("图片编辑需要上传参考图或选择上一张照片")
         if reference_names and not provider.capabilities.image_to_image:
@@ -1790,8 +1828,7 @@ class PersonaCanvasPlugin(Star):
                 for token in leases:
                     self.storage.release_asset(token)
         reference = reference_data if len(reference_data) > 1 else reference_data[0] if reference_data else None
-        if job_id:
-            self.storage.update_job(job_id, {"preparation_stage": "provider"})
+        stage["name"] = "provider"
         preflight = getattr(provider, "preflight", None)
         if callable(preflight):
             if reference is None:
@@ -1894,15 +1931,34 @@ class PersonaCanvasPlugin(Star):
                 provider, positive, negative, options, len(reference_names), reference_source
             ),
         }
-        job = self.storage.update_job(job_id, job_data) if job_id else self.storage.create_job(job_data)
-        job = self.storage.update_job(
-            job["id"],
-            {
-                "identity": {name: env.get(name, "") for name in ("astro_id", "cid")},
-                "delivery_revision": env["session"].get("revision", 0),
-                "delivery_pending_id": (env["session"].get("pending") or {}).get("request_id", ""),
-            },
+        job_data.update(
+            identity={name: env.get(name, "") for name in ("astro_id", "cid")},
+            delivery_revision=env["session"].get("revision", 0),
+            delivery_pending_id=(env["session"].get("pending") or {}).get("request_id", ""),
         )
+        # The opening steps are recorded with the job data in a single write.
+        basis = ((self.storage.job(job_id) or {}) if job_id else {}).get("request_basis") or {}
+        opening = [
+            self._trace_entry(
+                "request",
+                detail=("角色工具语义判断：" + basis.get("summary", ""))
+                if basis.get("source") == "model_tool"
+                else "明确请求 / 主动机会，角色已同意",
+            ),
+            self._trace_entry("role", "photo" if mode == "persona" else mode, caption),
+            self._trace_entry(
+                "conditions", detail=json.dumps(agreed, ensure_ascii=False) if agreed else "未设置额外拍摄条件"
+            ),
+            self._trace_entry(
+                "reference",
+                "warning" if reference_warning else "ok",
+                reference_warning or f"使用 {len(reference_names)} 张真实参考图",
+            ),
+        ]
+        if job_id:
+            job = self.storage.update_job(job_id, job_data, trace=opening)
+        else:
+            job = self.storage.create_job({**job_data, "trace": opening})
         if callable(getattr(provider, "recover", None)):
 
             async def save_progress(record):
@@ -1919,30 +1975,11 @@ class PersonaCanvasPlugin(Star):
 
             provider.on_progress = save_progress
         self._bind_job_task(job["id"], asyncio.current_task())
-        basis = job.get("request_basis") or {}
-        self._trace_job(
-            job["id"],
-            "request",
-            detail=("角色工具语义判断：" + basis.get("summary", ""))
-            if basis.get("source") == "model_tool"
-            else "明确请求 / 主动机会，角色已同意",
-        )
-        self._trace_job(job["id"], "role", "photo" if mode == "persona" else mode, caption)
-        self._trace_job(
-            job["id"], "conditions", detail=json.dumps(agreed, ensure_ascii=False) if agreed else "未设置额外拍摄条件"
-        )
-        self._photo_note(self.storage.job(job["id"]))
+        self._photo_note(job)
         success = False
         quota_token = None
-        failure_stage = "reference"
+        failure_stage = "quota"
         try:
-            self._trace_job(
-                job["id"],
-                "reference",
-                "warning" if reference_warning else "ok",
-                reference_warning or f"使用 {len(reference_names)} 张真实参考图",
-            )
-            failure_stage = "quota"
             async with self._generation_slot(source):
                 guard_reason = await self._delivery_guard(env=env, job=job)
                 if guard_reason:
@@ -1952,7 +1989,6 @@ class PersonaCanvasPlugin(Star):
                 )
                 if not allowed:
                     raise ValueError(reason)
-                self._trace_job(job["id"], "quota", detail="生成额度已预留")
                 if self.storage.job(job["id"]).get("cancel_requested"):
                     raise asyncio.CancelledError()
                 if source in {"active", "morning"}:
@@ -1960,9 +1996,15 @@ class PersonaCanvasPlugin(Star):
                     if not budget:
                         raise ValueError("今日主动照片预算已用完")
                     self.storage.finish_budget(budget, used=True)
-                generating = self.storage.update_job(job["id"], {"status": "generating", "phase": "dispatching"})
+                generating = self.storage.update_job(
+                    job["id"],
+                    {"status": "generating", "phase": "dispatching"},
+                    trace=[
+                        self._trace_entry("quota", detail="生成额度已预留"),
+                        self._trace_entry("provider", "running", provider.name),
+                    ],
+                )
                 self._photo_note(generating)
-                self._trace_job(job["id"], "provider", "running", provider.name)
                 failure_stage = "provider"
                 effective_timeout = self._timeouts(provider, options)[2]
                 try:
@@ -1974,13 +2016,8 @@ class PersonaCanvasPlugin(Star):
                     raise ProviderError(
                         f"生图请求超时（有效上限 {effective_timeout} 秒，接口与任务上限取较短值）"
                     ) from exc
-                self.storage.update_job(
-                    job["id"],
-                    {
-                        "request_summary": self._request_summary(
-                            provider, positive, negative, options, len(reference_names), reference_source
-                        )
-                    },
+                summary = self._request_summary(
+                    provider, positive, negative, options, len(reference_names), reference_source
                 )
                 if self.storage.job(job["id"]).get("cancel_requested"):
                     raise asyncio.CancelledError()
@@ -2005,28 +2042,23 @@ class PersonaCanvasPlugin(Star):
                         session["pending"] = {}
                         session = self.storage.save_session(env["key"], session)
                         env["session"] = session
-                job = self.storage.update_job(
-                    job["id"],
-                    {
-                        "status": "succeeded",
-                        "phase": "generated",
-                        "failure_stage": "",
-                        "asset": asset.name,
-                        "model": result.model,
-                        "state_after": (session or {}).get("state", {}),
-                        "state_committed": state_committed,
-                        "elapsed_ms": int((time.time() - job.get("at", time.time())) * 1000),
-                    },
-                )
+                done = {
+                    "status": "succeeded",
+                    "phase": "generated",
+                    "failure_stage": "",
+                    "asset": asset.name,
+                    "model": result.model,
+                    "state_after": (session or {}).get("state", {}),
+                    "state_committed": state_committed,
+                    "elapsed_ms": int((time.time() - job.get("at", time.time())) * 1000),
+                    "request_summary": summary,
+                }
                 if guard_reason:
-                    job = self.storage.update_job(job["id"], {"delivery_blocked": True, "delivery_note": guard_reason})
+                    done.update(delivery_blocked=True, delivery_note=guard_reason)
                 if state_committed:
-                    job = self.storage.update_job(
-                        job["id"],
-                        {
-                            "delivery_revision": session.get("revision", 0),
-                            "delivery_pending_id": (session.get("pending") or {}).get("request_id", ""),
-                        },
+                    done.update(
+                        delivery_revision=session.get("revision", 0),
+                        delivery_pending_id=(session.get("pending") or {}).get("request_id", ""),
                     )
                 job = self._trace_job(
                     job["id"],
@@ -2039,6 +2071,7 @@ class PersonaCanvasPlugin(Star):
                         if state_committed
                         else "较新状态保留，未覆盖"
                     ),
+                    patch=done,
                 )
                 self._photo_note(job)
                 self.storage.append_history(
@@ -2069,6 +2102,9 @@ class PersonaCanvasPlugin(Star):
                     "error": "用户已撤回本次拍摄"
                     if self.storage.job(job["id"]).get("cancel_requested")
                     else "生成任务被停止",
+                    "request_summary": self._request_summary(
+                        provider, positive, negative, options, len(reference_names), reference_source
+                    ),
                 },
             )
             self._photo_note(cancelled)
@@ -2095,8 +2131,15 @@ class PersonaCanvasPlugin(Star):
             raise asyncio.CancelledError()
         guard_reason = await self._delivery_guard(job=current)
         if guard_reason:
-            self.storage.update_job(job["id"], {"delivery_blocked": True, "delivery_note": guard_reason})
-            self._photo_note(self._trace_job(job["id"], "delivery_guard", "blocked", guard_reason))
+            self._photo_note(
+                self._trace_job(
+                    job["id"],
+                    "delivery_guard",
+                    "blocked",
+                    guard_reason,
+                    patch={"delivery_blocked": True, "delivery_note": guard_reason},
+                )
+            )
             if current.get("delivery_key"):
                 self.storage.update_delivery(
                     current["delivery_key"],
@@ -2113,17 +2156,19 @@ class PersonaCanvasPlugin(Star):
                 chain.message(job["caption"] + "\n")
             chain.file_image(str(self.storage.asset(job["asset"])))
         except Exception as exc:
-            self.storage.update_job(
-                job["id"],
-                {
-                    "status": "delivery_failed",
-                    "phase": "delivery_failed",
-                    "failure_stage": "delivery",
-                    "error": "图片已生成，但消息准备失败，尚未发送：" + self._error(exc),
-                },
-            )
             self._photo_note(
-                self._trace_job(job["id"], "delivery", "delivery_failed", "消息准备失败：" + self._error(exc))
+                self._trace_job(
+                    job["id"],
+                    "delivery",
+                    "delivery_failed",
+                    "消息准备失败：" + self._error(exc),
+                    patch={
+                        "status": "delivery_failed",
+                        "phase": "delivery_failed",
+                        "failure_stage": "delivery",
+                        "error": "图片已生成，但消息准备失败，尚未发送：" + self._error(exc),
+                    },
+                )
             )
             if job.get("delivery_key"):
                 self.storage.update_delivery(
@@ -2155,9 +2200,12 @@ class PersonaCanvasPlugin(Star):
                 raise DeliveryRejectedError("平台没有接受图片消息")
             if webchat:
                 note = "图片已生成，WebChat 会话发送调用已完成，但无法确认实时投递或平台历史保存；请检查原会话后再决定是否补发"
-                sent = self.storage.update_job(
+                sent = self._trace_job(
                     job["id"],
-                    {
+                    "delivery",
+                    "uncertain",
+                    note,
+                    patch={
                         "status": "uncertain",
                         "phase": "uncertain",
                         "error": note,
@@ -2165,16 +2213,17 @@ class PersonaCanvasPlugin(Star):
                         "delivery_evidence": "unverified",
                     },
                 )
-                sent = self._trace_job(job["id"], "delivery", "uncertain", note)
                 self._photo_note(sent)
                 if job.get("delivery_key"):
                     self.storage.update_delivery(
                         job["delivery_key"], {"status": "uncertain", "job_id": job["id"], "error": note}
                     )
                 return sent
-            sent = self.storage.update_job(
+            sent = self._trace_job(
                 job["id"],
-                {
+                "delivery",
+                detail="发送调用已完成，终端送达未知",
+                patch={
                     "status": "sent",
                     "phase": "sent",
                     "error": "",
@@ -2182,46 +2231,61 @@ class PersonaCanvasPlugin(Star):
                     "delivery_evidence": "call_completed",
                 },
             )
-            sent = self._trace_job(job["id"], "delivery", detail="发送调用已完成，终端送达未知")
             self._photo_note(sent)
             if job.get("delivery_key"):
                 self.storage.update_delivery(job["delivery_key"], {"status": "sent", "job_id": job["id"]})
             return sent
         except DeliveryRejectedError as exc:
-            self.storage.update_job(
-                job["id"],
-                {
-                    "status": "delivery_failed",
-                    "phase": "delivery_failed",
-                    "failure_stage": "delivery",
-                    "error": "发送未被接受，原图已保留，可补发：" + self._error(exc),
-                },
+            self._photo_note(
+                self._trace_job(
+                    job["id"],
+                    "delivery",
+                    "delivery_failed",
+                    self._error(exc),
+                    patch={
+                        "status": "delivery_failed",
+                        "phase": "delivery_failed",
+                        "failure_stage": "delivery",
+                        "error": "发送未被接受，原图已保留，可补发：" + self._error(exc),
+                    },
+                )
             )
-            self._photo_note(self._trace_job(job["id"], "delivery", "delivery_failed", self._error(exc)))
             if job.get("delivery_key"):
                 self.storage.update_delivery(
                     job["delivery_key"], {"status": "delivery_failed", "error": self._error(exc)}
                 )
             raise
         except asyncio.CancelledError:
-            self.storage.update_job(
-                job["id"],
-                {"status": "uncertain", "phase": "uncertain", "error": "发送被中断，结果不确定，请先检查聊天记录"},
+            self._photo_note(
+                self._trace_job(
+                    job["id"],
+                    "delivery",
+                    "uncertain",
+                    "发送被中断",
+                    patch={
+                        "status": "uncertain",
+                        "phase": "uncertain",
+                        "error": "发送被中断，结果不确定，请先检查聊天记录",
+                    },
+                )
             )
-            self._photo_note(self._trace_job(job["id"], "delivery", "uncertain", "发送被中断"))
             if job.get("delivery_key"):
                 self.storage.update_delivery(job["delivery_key"], {"status": "uncertain"})
             raise
         except Exception as exc:
-            self.storage.update_job(
-                job["id"],
-                {
-                    "status": "uncertain",
-                    "phase": "uncertain",
-                    "error": "图片已生成，发送结果不确定：" + self._error(exc),
-                },
+            self._photo_note(
+                self._trace_job(
+                    job["id"],
+                    "delivery",
+                    "uncertain",
+                    self._error(exc),
+                    patch={
+                        "status": "uncertain",
+                        "phase": "uncertain",
+                        "error": "图片已生成，发送结果不确定：" + self._error(exc),
+                    },
+                )
             )
-            self._photo_note(self._trace_job(job["id"], "delivery", "uncertain", self._error(exc)))
             if job.get("delivery_key"):
                 self.storage.update_delivery(job["delivery_key"], {"status": "uncertain", "error": self._error(exc)})
             raise
@@ -2534,7 +2598,7 @@ class PersonaCanvasPlugin(Star):
             "targets": copy.deepcopy(self.storage.targets["items"]),
             "history": [],
             "jobs": [],
-            "sessions": self.storage.list_sessions(),
+            # Sessions come from their own endpoint; sending them twice is waste.
             "capabilities": capabilities,
             "integration": {
                 "web_api": callable(getattr(self.context, "register_web_api", None)),
@@ -2583,7 +2647,8 @@ class PersonaCanvasPlugin(Star):
         return await (self.active or ActiveScheduler(self)).inspect_target(copy.deepcopy(target))
 
     async def web_sessions(self):
-        return {"items": self.storage.list_sessions()}
+        # The console shows recent sessions; older ones stay in the database.
+        return {"items": self.storage.list_sessions(limit=SESSION_LIST_LIMIT)}
 
     async def web_jobs_query(self, body):
         from .page_api import preview_descriptor
@@ -2991,8 +3056,8 @@ class PersonaCanvasPlugin(Star):
             }
             if current.get("status") != "cancelled" and not current.get("cancel_requested"):
                 updates.update(status="succeeded", phase="recovered", error="")
-            job = self.storage.update_job(identifier, updates)
-            self._photo_note(self._trace_job(identifier, "recovery", "completed", updates["delivery_note"]))
+            job = self._trace_job(identifier, "recovery", "completed", updates["delivery_note"], patch=updates)
+            self._photo_note(job)
             self.storage.append_history(
                 {
                     "ok": True,
@@ -3050,7 +3115,6 @@ class PersonaCanvasPlugin(Star):
             if not destination or destination.startswith("webui:"):
                 raise ValueError("工作台照片没有聊天发送目标，请直接查看或下载原图")
             self.storage.asset(job["asset"])
-            self.storage.update_job(identifier, {"resend_count": int(job.get("resend_count", 0)) + 1})
             self._trace_job(
                 identifier,
                 "resend",
@@ -3058,6 +3122,7 @@ class PersonaCanvasPlugin(Star):
                 "用户已检查聊天记录并确认未收到，恢复补发已保存原图"
                 if recover_sent
                 else "用户明确补发已保存原图，不重新生成",
+                patch={"resend_count": int(job.get("resend_count", 0)) + 1},
             )
             try:
                 await self._send_job(job, umo=destination)

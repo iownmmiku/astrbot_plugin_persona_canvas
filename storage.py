@@ -135,6 +135,25 @@ _ASSET_SUFFIXES = frozenset({"png", "jpg", "jpeg", "webp", "gif", "avif", "bin"}
 _PAYLOAD_NAME = re.compile(r'(?<![^"\\/])[^"\\/]*\.[^"\\/]*')
 # json.dumps escapes these, so such names cannot be matched in raw payloads.
 _UNSCANNABLE_NAME = re.compile(r'["\x00-\x1f]')
+# Idle visual sessions and never-configured chat targets are pruned after this.
+SESSION_MAX_IDLE_SEC = 90 * 86400
+TARGET_MAX_IDLE_SEC = 90 * 86400
+# Jobs that may still run or be resent need their session.
+_SESSION_JOB_STATUSES = frozenset(
+    {"queued", "deciding", "generating", "succeeded", "sending", "uncertain", "delivery_failed"}
+)
+# Keys only the console writes when a chat target is saved.
+_TARGET_SETTING_KEYS = (
+    "persona_id",
+    "start",
+    "end",
+    "timezone",
+    "min_gap_sec",
+    "min_idle_sec",
+    "silence_after",
+    "morning_start",
+    "morning_end",
+)
 
 
 class StorageError(RuntimeError):
@@ -235,7 +254,9 @@ class Storage:
                 self._backup_database(version)
             self._create_schema()
             self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=FULL")
+            # NORMAL in WAL mode never corrupts the database and survives process
+            # crashes; only an OS crash or power loss may drop the last commits.
+            self._db.execute("PRAGMA synchronous=NORMAL")
             if not self._db.execute("SELECT 1 FROM documents LIMIT 1").fetchone():
                 source = self.root
                 if directory is None and not any((self.root / name).exists() for name in _LEGACY_FILES):
@@ -641,13 +662,73 @@ class Storage:
                 self._db.rollback()
                 raise
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Sessions, most recently updated first; ``limit`` bounds console lists."""
+        sql, args = "SELECT payload FROM sessions ORDER BY updated_at DESC", ()
+        if limit is not None:
+            sql, args = sql + " LIMIT ?", (max(1, min(1000, int(limit))),)
         with self._lock:
             self._check_open()
-            return [
-                _decoded(row["payload"], "session")
-                for row in self._db.execute("SELECT payload FROM sessions ORDER BY updated_at DESC")
-            ]
+            return [_decoded(row["payload"], "session") for row in self._db.execute(sql, args)]
+
+    def prune_sessions(self, max_idle_sec: float, batch_size: int = 200) -> int:
+        """Delete visual sessions idle longer than ``max_idle_sec``.
+
+        A new AstrBot conversation creates a new session, so old ones would
+        otherwise accumulate forever. Sessions with live conditions, or used by
+        a job that may still run or be resent, are kept.
+        """
+        now = time.time()
+        size = max(1, min(1000, int(batch_size)))
+        with self._lock, self._db:
+            self._check_open()
+            busy = set()
+            marks = ",".join("?" * len(_SESSION_JOB_STATUSES))
+            for row in self._db.execute(
+                f"SELECT payload FROM jobs WHERE status IN ({marks})", sorted(_SESSION_JOB_STATUSES)
+            ):
+                busy.add(str(_decoded(row["payload"], "job").get("session_key") or ""))
+            stale = []
+            for row in self._db.execute(
+                "SELECT umo,payload FROM sessions WHERE updated_at<? ORDER BY updated_at LIMIT ?",
+                (now - max_idle_sec, size),
+            ):
+                pending = _decoded(row["payload"], "session").get("pending") or {}
+                live = isinstance(pending, dict) and pending and self._timestamp(pending.get("expires_at")) > now
+                if row["umo"] not in busy and not live:
+                    stale.append((row["umo"],))
+            self._db.executemany("DELETE FROM sessions WHERE umo=?", stale)
+            return len(stale)
+
+    def prune_targets(self, max_idle_sec: float) -> int:
+        """Drop chats that were never configured and have been quiet too long.
+
+        Every chat the bot sees becomes a target. Ones the console never
+        touched (no proactive, reply images, persona or window settings) are
+        removed after ``max_idle_sec`` without messages. Unknown activity
+        (no timestamps, e.g. very old data) is kept. Call on the event loop:
+        observers mutate the same in-memory list.
+        """
+        now = time.time()
+        with self._lock:
+            self._check_open()
+            items = self.targets["items"]
+            keep = []
+            for item in items:
+                seen = max(float(item.get("last_inbound") or 0), float(item.get("last_active") or 0))
+                configured = (
+                    item.get("enabled")
+                    or item.get("reply_image_enabled")
+                    or any(key in item for key in _TARGET_SETTING_KEYS)
+                )
+                if configured or not seen or now - seen <= max_idle_sec:
+                    keep.append(item)
+            removed = len(items) - len(keep)
+            if removed:
+                items[:] = keep
+                with self._db:
+                    self._write_document("targets", self.targets)
+            return removed
 
     def claim_photo_request(self, session_key: str, persona_id: str, request_id: str, job_id: str) -> dict[str, Any]:
         """Claim an agreed request once; failures retain the original job claim.
@@ -691,6 +772,11 @@ class Storage:
                 session["revision"] = int(session.get("revision", 0)) + 1
                 session["updated_at"] = time.time()
                 self._write_session(session)
+                # Record the agreement on the job in the same transaction.
+                job.update(confirmed_request_id=request_id, updated_at=session["updated_at"])
+                self._db.execute(
+                    "UPDATE jobs SET updated_at=?,payload=? WHERE id=?", (job["updated_at"], _json(job), job_id)
+                )
                 self._db.commit()
                 return {"claimed": True, "job_id": job_id, "session": copy.deepcopy(session)}
             except Exception:
@@ -816,12 +902,17 @@ class Storage:
             row = self._db.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()
             return _decoded(row["payload"], "job") if row else None
 
-    def update_job(self, job_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def update_job(
+        self, job_id: str, patch: dict[str, Any], *, trace: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Merge ``patch`` and append ``trace`` entries (last 30 kept) in one write."""
         with self._lock, self._db:
             item = self.job(job_id)
             if item is None:
                 raise StorageError("任务不存在")
             item = {**item, **copy.deepcopy(patch), "id": job_id, "at": item["at"], "updated_at": time.time()}
+            if trace:
+                item["trace"] = (list(item.get("trace") or []) + copy.deepcopy(list(trace)))[-30:]
             self._validate_status(item, JOB_STATUSES)
             item = self._scrub_known_secrets(item)
             self._db.execute(
@@ -979,9 +1070,11 @@ class Storage:
                 "INSERT INTO actions(id,session_key,at,updated_at,payload) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session_key=excluded.session_key,updated_at=excluded.updated_at,payload=excluded.payload",
                 (identity, str(item.get("session_key") or ""), item["at"], now, _json(item)),
             )
-            self._db.execute(
-                "DELETE FROM actions WHERE id IN (SELECT id FROM actions ORDER BY updated_at DESC LIMIT -1 OFFSET 1000)"
-            )
+            if row is None:
+                # Only a new record can push the table past its bound.
+                self._db.execute(
+                    "DELETE FROM actions WHERE id IN (SELECT id FROM actions ORDER BY updated_at DESC LIMIT -1 OFFSET 1000)"
+                )
             return copy.deepcopy(item)
 
     def recent_actions(self, session_key: str = "", limit: int = 50) -> list[dict]:
@@ -1222,7 +1315,8 @@ class Storage:
                 "DELETE FROM budget_usage WHERE rowid IN (SELECT u.rowid FROM budget_usage u WHERE u.day<? AND NOT EXISTS (SELECT 1 FROM budget_reservations r WHERE r.kind=u.kind AND r.day=u.day) ORDER BY u.day LIMIT ?)",
                 (cutoff.isoformat(), size),
             ).rowcount
-        return {**result, "quota_days_deleted": quota, "budget_days_deleted": budget}
+        sessions = self.prune_sessions(SESSION_MAX_IDLE_SEC, batch_size=size)
+        return {**result, "quota_days_deleted": quota, "budget_days_deleted": budget, "sessions_deleted": sessions}
 
     def cleanup_history(self, limit: int, *, batch_size: int | None = None) -> dict[str, int]:
         """Bound history/finished jobs and retain delivery records for 30 days.
