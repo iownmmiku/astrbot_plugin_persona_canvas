@@ -48,7 +48,7 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.20"
+VERSION = "0.5.21"
 SESSION_LIST_LIMIT = 50
 INTENT_MODES = {"persona": "persona_selfie", "scene": "scene", "edit": "image_edit"}
 
@@ -1432,8 +1432,8 @@ class PersonaCanvasPlugin(Star):
         """根据上下文判断用户要照片/绘图且你愿意时，直接实际生图并发图，无需用户重复关键词。填写 request_summary；已有条件时还需 confirmed_request_id。普通聊天、否定、引用、拒绝、提条件时不得调用。一次请求一次图片。
 
         Args:
-            prompt (string): 你同意的拍摄描述，体现镜头、动作与情绪，保持固定长相。
-            mode (string): persona 人设自拍，scene 普通场景绘图，edit 真实参考图编辑。
+            prompt (string): 你同意的照片或绘图描述。persona 体现镜头、动作与情绪并保持你的固定长相；scene 直接写要画的人物、情节和画面。
+            mode (string): persona 你自己的照片；scene 普通绘图，不加入你的形象，可以画别人、故事画面、插画或风景；edit 编辑真实参考图。
             caption (string): 图片附带的简短角色台词。
             outfit (string): 本次持续换装，未改变留空。
             pose (string): 新姿势，未改变留空。

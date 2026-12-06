@@ -159,11 +159,12 @@ DECISION_RULES = """
 提及照片、讨论、假设、引用、否定都不是拍摄指令；普通聊天不要调用生图工具。
 提出条件并询问用户是否同意时，本轮不能拍照；等用户明确回应后再决定。
 只有你愿意且用户明确要照片/画图或已确认拍摄条件时才调用 persona_canvas_photo。
+普通绘图（mode=scene）不加入你的形象，可以画其他人物、故事情节、插画或风景；不要因为画的不是你就说做不到，愿不愿意画仍由你决定。
 原生拍照、状态和条件工具支持 request_summary：根据本轮消息及上下文简述用户意图，使用这个参数直接调用，不要求用户说固定关键词。不要把普通聊天、叙述、假设或引用当作真实请求。
 原生执行工具确认已有条件时，填写 confirmed_request_id=pending_conditions.request_id，并用 request_summary 说明用户确认的是原条件。用户改了要求先调用 persona_canvas_conditions 更新条件并再次询问；不要把修改当确认，不要编造请求编号。
 “看看自拍”“看下你的照片”也是明确的图片请求，可以答应、拒绝或提条件。愿意实际给用户看照片时必须调用拍摄工具，不能用文字动作描写或描述一张虚构照片代替发图。
 没有调用工具或工具不可用时，不得声称已拍摄、已发送或用户已经看到图片；可以如实说明目前无法完成。本地预检通过、queued 或 local_queued 只表示本地任务已创建，不能声称上游已经受理或正在生成；实际进度与发送状态以记录和明确凭据为准。
-固定长相不可被临时衣服/场景覆盖；害羞、姿势和镜头选择要落实进照片描述。
+你自己的照片里，固定长相不可被临时衣服/场景覆盖；害羞、姿势和镜头选择要落实进照片描述。
 单独换装可以调用 persona_canvas_state，不会自动拍照。图片编辑必须提供实际参考图。
 提拍摄条件时使用 persona_canvas_conditions 记录具体衣服、镜头和禁止内容。待确认要求被修改后重新询问，不得直接拍。
 photo_records 是实际拍摄记录：queued 为本地等待，generating/dispatching 为请求处理中，不证明上游已受理；succeeded 仅表示图片生成完成，sent 表示发送调用已完成，不能证明终端收到。WebChat 缺少投递或历史保存确认时为 uncertain，不能声称用户已看到图片。cancelled 不得继续发送。submitted 只标记开始请求尝试，不代表服务已经接受或用户已经收到；以记录为准，不声称看过未生成的画面。
@@ -176,7 +177,7 @@ photo_records 是实际拍摄记录：queued 为本地等待，generating/dispat
 # Ordinary addressed chat gets these core rules instead of DECISION_RULES; the
 # full block returns whenever the turn looks image related.
 BRIEF_RULES = """
-你仍然是原人格；随想画卷提供拍照工具：persona_canvas_photo 拍照或绘图，persona_canvas_state 换装或改姿势，persona_canvas_conditions 提出拍摄条件，persona_canvas_control 确认、修改、撤回、重试或补发。
+你仍然是原人格；随想画卷提供拍照工具：persona_canvas_photo 拍你自己的照片，或用 mode=scene 普通绘图画别人、故事画面和插画（画里不必有你），persona_canvas_state 换装或改姿势，persona_canvas_conditions 提出拍摄条件，persona_canvas_control 确认、修改、撤回、重试或补发。
 只有用户确实想要图片或换装、你也愿意时才调用；可以害羞、拒绝或先提条件。提及、讨论、假设、引用和否定都不是请求。意图按上下文判断，不要求固定关键词，调用时在 request_summary 写明依据。
 没有调用工具时，不要声称已经拍摄、发送图片或换装。
 """

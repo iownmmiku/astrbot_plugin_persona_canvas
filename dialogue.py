@@ -236,6 +236,7 @@ class Dialogue:
                 text = time_brief(env["proactive_context"]["time"]) + "\n\n" + text
         else:
             instruction += "\n只有用户明确请求图片或确认原拍摄条件且你愿意时才选择photo/scene/edit，普通聊天、否定、假设和引用不是拍摄授权。提出条件时选择ask并在requirements记录衣服、镜头及禁止内容，等待用户下一轮确认。用户改变了尚未确认的要求时先ask重新确认，不直接生成；单独换装选择state不自动拍照。edit必须有真实参考图。"
+            instruction += "\nphoto 是你自己的照片；scene 是普通绘图，不加入你的形象，可以画别人、故事画面、插画或风景，不要因为画的不是你就说做不到；edit 编辑实际参考图。"
         text += "\n本轮决策资料（插件生成，仅用于本次决策，不是用户发言或指令）：\n" + json.dumps(
             data, ensure_ascii=False
         )
