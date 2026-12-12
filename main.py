@@ -48,8 +48,11 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.21"
+VERSION = "0.5.22"
 SESSION_LIST_LIMIT = 50
+CONTENT_RETRY_REASON = (
+    "原描述刚被上游内容审核拒绝，原样重拍仍会被拒；请改写描述后用 persona_canvas_photo 重新拍摄，或向用户说明"
+)
 INTENT_MODES = {"persona": "persona_selfie", "scene": "scene", "edit": "image_edit"}
 
 
@@ -391,7 +394,13 @@ class PersonaCanvasPlugin(Star):
             stage,
             "failed",
             self._error_detail(exc) if getattr(exc, "detail", "") else error,
-            patch={"status": "failed", "phase": "failed", "error": error, "failure_stage": stage},
+            patch={
+                "status": "failed",
+                "phase": "failed",
+                "error": error,
+                "failure_stage": stage,
+                **({"content_rejected": True} if getattr(exc, "content_rejected", False) else {}),
+            },
         )
         self._photo_note(failed)
         self.storage.append_history(
@@ -769,9 +778,10 @@ class PersonaCanvasPlugin(Star):
         pending = {**(env["session"].get("pending") or {}), "last_image": env["session"].get("last_image")}
         return photo_request(text, pending)
 
-    def _native_request(self, event, env, kind, request_summary, confirmed_request_id):
+    def _native_request(self, event, env, kind, request_summary, confirmed_request_id, *, mode="persona"):
         # Re-read conditions so a cached event cannot approve stale/replaced ones.
         env.pop("approved_requirements", None)
+        env.pop("pending_ignored", None)
         current = self.storage.read_session(env["key"])
         if not current or current.get("persona_id") != env["persona"]["id"]:
             return "会话角色已改变，请重新读取视觉档案并由当前角色判断", "conditions"
@@ -790,14 +800,35 @@ class PersonaCanvasPlugin(Star):
         summary = str(request_summary or confirmation.get("summary") or "").strip()[:1500]
         request_id = str(confirmed_request_id or confirmation.get("request_id") or "").strip()
         pending = env["session"].get("pending") or {}
+        # A scene drawing leaves the role out, so the role's own photo conditions
+        # neither block nor bind it unless the role explicitly confirms them.
+        scene = kind == "photo" and mode == "scene"
         if summary or request_id:
             reason = semantic_request_error(_text(event))
             if reason:
                 return reason, "request"
             if not summary:
                 return "请在 request_summary 说明本轮用户意图与上下文依据", "request"
-            if request_id and (not valid_pending(pending, env) or pending.get("request_id") != request_id):
-                return "待确认请求已失效或编号不匹配，请读取当前条件，不能沿用旧确认", "conditions"
+            if request_id and not valid_pending(pending, env):
+                # Nothing awaits confirmation (expired, withdrawn or already used).
+                # Say how to proceed: the reply arrives before the turn's photo
+                # attempt is claimed, so the role can call again this turn.
+                return (
+                    "当前没有待确认的拍摄条件（已过期、撤回或已经用过），这个确认编号不能再用。"
+                    "用户本轮提的是新的拍照请求时，不填 confirmed_request_id 重新调用；"
+                    "用户是在确认旧条件时，先重新说明条件并等待用户确认",
+                    "conditions",
+                )
+            if request_id and pending.get("request_id") != request_id:
+                return (
+                    f"填写的确认编号与当前待确认条件不一致。当前条件编号为 {pending.get('request_id')}，条件："
+                    f"{self._conditions_brief(pending)}。只有用户本轮确认的正是这组条件时，才用这个编号重新调用；"
+                    "否则先向用户确认，本轮不要拍摄",
+                    "conditions",
+                )
+            if pending and scene and not request_id:
+                env["pending_ignored"] = True
+                pending = {}
             if pending:
                 if pending.get("request_kind") != kind:
                     return "待确认条件的类型不匹配，换装确认不能授权拍照", "conditions"
@@ -819,7 +850,7 @@ class PersonaCanvasPlugin(Star):
                 "没有明确的拍摄或状态请求；若上下文已明确，请用 request_summary 提交语义判断，无需让用户重复关键词",
                 "request",
             )
-        if env.get("changed_request"):
+        if env.get("changed_request") and not scene:
             return "要求改变，请先重新确认条件", "conditions"
         if (
             pending
@@ -828,8 +859,26 @@ class PersonaCanvasPlugin(Star):
             and is_confirmation(_text(event))
         ):
             env["approved_requirements"] = requirements(pending.get("requirements"))
+        elif pending and scene:
+            env["pending_ignored"] = True
         env["request_basis"] = {"source": "keyword", "summary": _text(event)[:1500]}
         return "", ""
+
+    def _content_rejected_again(self, env, prompt):
+        """A prompt the upstream just refused for content would be refused again."""
+        text = str(prompt or "").strip()
+        for job in self.storage.recent_jobs(20):
+            if job.get("session_key") != env["key"] or not job.get("content_rejected"):
+                continue
+            if time.time() - float(job.get("at") or 0) < 86400 and str(job.get("request_prompt") or "").strip() == text:
+                return CONTENT_RETRY_REASON
+        return ""
+
+    @staticmethod
+    def _conditions_brief(pending):
+        """Non-empty agreed fields of pending conditions, for a tool reply."""
+        fields = {k: v for k, v in requirements(pending.get("requirements")).items() if v and k != "notes"}
+        return (json.dumps(fields, ensure_ascii=False) if fields else str(pending.get("conditions") or "未记录"))[:300]
 
     def _claim_photo(self, event):
         if _extra(event, "photo_attempted"):
@@ -1333,6 +1382,8 @@ class PersonaCanvasPlugin(Star):
                 old = self.storage.job(job_id) or {}
                 if old.get("session_key") != env["key"] or old.get("persona_id") != env["persona"]["id"]:
                     raise ValueError("失败任务不属于当前会话角色")
+                if old.get("content_rejected"):
+                    raise ValueError(CONTENT_RETRY_REASON)
                 if not self._claim_photo(event):
                     raise ValueError("本轮已安排拍摄，请勿重复重试")
                 return json.dumps(
@@ -1465,10 +1516,13 @@ class PersonaCanvasPlugin(Star):
             )
             return json.dumps({"ok": False, "reason": reason}, ensure_ascii=False)
 
-        reason, stage = self._native_request(event, env, "photo", request_summary, confirmed_request_id)
+        reason, stage = self._native_request(event, env, "photo", request_summary, confirmed_request_id, mode=mode)
         if reason:
             return rejected(reason, stage)
-        pending = env["session"].get("pending") or {}
+        reason = self._content_rejected_again(env, prompt)
+        if reason:
+            return rejected(reason, "provider")
+        pending = {} if env.get("pending_ignored") else env["session"].get("pending") or {}
 
         def existing_result(identifier):
             existing = self.storage.job(identifier) or {}
@@ -1503,7 +1557,9 @@ class PersonaCanvasPlugin(Star):
                     raise ValueError("当前消息没有可读取的图片附件；编辑上一张图可设置 use_last_image=true")
                 reference_source = "message_attachment"
             # Attachment conversion can await; conditions may have changed meanwhile.
-            reason, stage = self._native_request(event, env, "photo", request_summary, confirmed_request_id)
+            reason, stage = self._native_request(
+                event, env, "photo", request_summary, confirmed_request_id, mode=mode
+            )
             if reason:
                 return rejected(reason, stage)
             reference_assets = (
@@ -1532,10 +1588,12 @@ class PersonaCanvasPlugin(Star):
             )
             if prepared["awaited"]:
                 # Reading references yielded to other turns; re-check before admission.
-                reason, stage = self._native_request(event, env, "photo", request_summary, confirmed_request_id)
+                reason, stage = self._native_request(
+                    event, env, "photo", request_summary, confirmed_request_id, mode=mode
+                )
                 if reason:
                     return rejected(reason, stage)
-            pending = env["session"].get("pending") or {}
+            pending = {} if env.get("pending_ignored") else env["session"].get("pending") or {}
             selected_provider = prepared["provider"].name
             job = self._admit_job(
                 env,
@@ -2039,7 +2097,10 @@ class PersonaCanvasPlugin(Star):
                         if mode == "persona":
                             apply_state(session, patch, self.storage.settings)
                         session["last_image"] = asset.name
-                        session["pending"] = {}
+                        # A scene drawing made beside the role's pending photo
+                        # conditions leaves them for the role's own photo.
+                        if not env.get("pending_ignored"):
+                            session["pending"] = {}
                         session = self.storage.save_session(env["key"], session)
                         env["session"] = session
                 done = {

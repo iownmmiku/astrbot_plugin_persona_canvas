@@ -36,6 +36,16 @@ MAX_IMAGE_PIXELS = 36_000_000
 _IMAGE_INFO_CACHE: OrderedDict[bytes, tuple[str, str, tuple[int, int]]] = OrderedDict()
 _IMAGE_INFO_CACHE_SIZE = 64
 _IMAGE_INFO_LOCK = threading.Lock()
+CONTENT_REJECTED = "上游内容审核拒绝了这次画面，请换一种描述"
+# Refusals for content reasons, as OpenAI-compatible, Azure and Chinese relay
+# services word them. Matched only against the redacted error message and
+# code, never the raw body, which may echo the request.
+_CONTENT_REJECTION = re.compile(
+    r"content[_ ]?(?:policy|filter)|moderation[_ ]?blocked|safety[_ ]system|safety[_ ]violation"
+    r"|rejected by (?:the |our )?safety|responsible ?ai"
+    r"|内容(?:政策|安全|审核)|安全审核|违反.{0,12}(?:政策|规定|准则)|违规内容|敏感内容|(?:无法|不能)生成这[类种版样张]",
+    re.I,
+)
 
 try:
     from ..common import secret_key as _secret_field
@@ -49,9 +59,11 @@ class ProviderError(RuntimeError):
     The message may reach the chat; the detail is meant for the console only.
     """
 
-    def __init__(self, message: Any = "", *, detail: str = ""):
+    def __init__(self, message: Any = "", *, detail: str = "", content_rejected: bool = False):
         super().__init__(message)
         self.detail = detail
+        # The upstream refused the content; resending the same prompt will fail again.
+        self.content_rejected = content_rejected
 
 
 @dataclass
@@ -431,6 +443,19 @@ class ImageProvider:
         text = re.sub(r"\s+", " ", text).strip()
         return self._safe_error(text)[:200] if text else ""
 
+    @staticmethod
+    def _content_rejected(raw: bytes, detail: str) -> bool:
+        """Whether an error response is an upstream content refusal."""
+        code = ""
+        try:
+            payload = json.loads(raw[:65536].decode("utf-8", "replace"))
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            code = " ".join(str(error.get(key) or "") for key in ("code", "type"))
+        return bool(_CONTENT_REJECTION.search(f"{detail} {code}"))
+
     @contextlib.asynccontextmanager
     async def _shared_session(self):
         """Reuse one connection pool for a burst of requests, such as polling."""
@@ -486,6 +511,9 @@ class ImageProvider:
                 raw = await self._read_response(response, limit)
                 content_type = response.headers.get("Content-Type", "")
                 if not 200 <= response.status < 300:
+                    detail = self._error_detail(raw, content_type)
+                    if response.status != 429 and self._content_rejected(raw, detail):
+                        raise ProviderError(CONTENT_REJECTED, detail=detail, content_rejected=True)
                     hint = (
                         "检查 Key、权限和模型"
                         if response.status in {401, 403}
@@ -495,7 +523,7 @@ class ImageProvider:
                     )
                     # Error bodies can echo private request JSON or credentials:
                     # the message stays generic, a redacted excerpt goes to detail.
-                    raise ProviderError(f"HTTP {response.status}：{hint}", detail=self._error_detail(raw, content_type))
+                    raise ProviderError(f"HTTP {response.status}：{hint}", detail=detail)
                 return raw, content_type, response.status
 
         try:
