@@ -48,7 +48,7 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.22"
+VERSION = "0.5.23"
 SESSION_LIST_LIMIT = 50
 CONTENT_RETRY_REASON = (
     "原描述刚被上游内容审核拒绝，原样重拍仍会被拒；请改写描述后用 persona_canvas_photo 重新拍摄，或向用户说明"
@@ -638,6 +638,12 @@ class PersonaCanvasPlugin(Star):
                             "error": "工作流可能已提交，须先检查原任务结果，不自动重新生图",
                         },
                     )
+                elif delivery.get("kind") == "chat":
+                    # Only scheduled messages retry; a chat photo waits for the user.
+                    self.storage.update_delivery(
+                        delivery["key"],
+                        {"status": "failed", "retryable": False, "error": "重启中断，照片尚未发送；聊天拍照不会自动重试"},
+                    )
                 else:
                     self.storage.update_delivery(
                         delivery["key"],
@@ -893,6 +899,18 @@ class PersonaCanvasPlugin(Star):
             _extra(event, "delivery_key", key, set_value=True)
         return True
 
+    def _release_claim(self, event, reason, status="skipped"):
+        """Close this message's chat delivery when no job will send under it.
+
+        Call only after this same call won _claim_photo: one claimant per
+        message, so a delivery that a queued job still owns is never closed.
+        """
+        key = _extra(event, "delivery_key", "") if event is not None else ""
+        if not key or (self.storage.delivery(key) or {}).get("status") not in {"claimed", "decided"}:
+            return
+        field = "error" if status == "failed" else "reason"
+        self.storage.update_delivery(key, {"status": status, "retryable": False, field: str(reason)[:500]})
+
     def _admit_job(self, env, prepared, fields, *, event=None, previous=None):
         """Record a locally preflighted job before background dispatch."""
         provider = prepared["provider"]
@@ -1075,7 +1093,7 @@ class PersonaCanvasPlugin(Star):
                     {
                         "stage": "tool",
                         "status": status,
-                        "detail": "本轮有明确图片请求，但未调用拍照工具，未创建生成任务。请检查 AstrBot 工具开关、人格工具限制与模型工具调用能力；仅凭文字回复无法确认具体原因。",
+                        "detail": "本轮判断为图片请求，但角色没有调用拍照工具，未创建生成任务。常见原因是角色婉拒、追问细节或转为聊天，也可能是工具不可用；仅凭文字回复无法区分。若角色明显同意拍摄却没有调用，再检查 AstrBot 工具开关、人格工具限制与模型工具调用能力。",
                     }
                 )
             self.storage.record_action(
@@ -1386,9 +1404,14 @@ class PersonaCanvasPlugin(Star):
                     raise ValueError(CONTENT_RETRY_REASON)
                 if not self._claim_photo(event):
                     raise ValueError("本轮已安排拍摄，请勿重复重试")
-                return json.dumps(
-                    {"ok": True, **await self._retry_job({"id": job_id}, event=event)}, ensure_ascii=False
-                )
+                try:
+                    retried = await self._retry_job({"id": job_id}, event=event)
+                except Exception as exc:
+                    self._release_claim(event, self._error(exc))
+                    raise
+                if retried.get("reused"):
+                    self._release_claim(event, "原请求已有重试任务 " + str(retried.get("job_id") or ""))
+                return json.dumps({"ok": True, **retried}, ensure_ascii=False)
             if action == "resend":
                 if (
                     cancel_request(_text(event))
@@ -1401,10 +1424,14 @@ class PersonaCanvasPlugin(Star):
                     raise ValueError("照片任务不属于当前会话角色")
                 if not self._claim_photo(event):
                     raise ValueError("本轮已执行，请勿重复补发")
-                return json.dumps(
-                    await self._resend_job({"id": job_id, "confirm_uncertain": confirm_uncertain}, event=event),
-                    ensure_ascii=False,
-                )
+                try:
+                    resent = await self._resend_job({"id": job_id, "confirm_uncertain": confirm_uncertain}, event=event)
+                except Exception as exc:
+                    self._release_claim(event, self._error(exc))
+                    raise
+                # The saved image goes out under the original job's delivery record.
+                self._release_claim(event, "补发原任务 " + job_id + " 的已保存照片，发送结果见原任务")
+                return json.dumps(resent, ensure_ascii=False)
             raise ValueError("action 仅支持 confirm/revise/cancel/retry/resend")
         except Exception as exc:
             return json.dumps({"ok": False, "reason": self._error(exc)}, ensure_ascii=False)
@@ -1499,8 +1526,11 @@ class PersonaCanvasPlugin(Star):
         self._track_current()
         _extra(event, "native_tool_seen", True, set_value=True)
         env = await self._env(event)
+        # Whether this call queued a job under the message's delivery key.
+        outcome = {"queued": False, "reason": "本轮未创建生成任务"}
 
         def rejected(reason, stage):
+            outcome["reason"] = reason
             self.storage.record_action(
                 {
                     "kind": "decision",
@@ -1525,6 +1555,7 @@ class PersonaCanvasPlugin(Star):
         pending = {} if env.get("pending_ignored") else env["session"].get("pending") or {}
 
         def existing_result(identifier):
+            outcome["reason"] = "该请求已有任务 " + str(identifier) + "，不再重复生成"
             existing = self.storage.job(identifier) or {}
             return json.dumps(
                 {
@@ -1636,6 +1667,7 @@ class PersonaCanvasPlugin(Star):
                 )
                 await self._send_job(generated, umo=generated["umo"])
 
+            outcome["queued"] = True
             self._spawn(self._run_job(job["id"], work, event=event), "persona-canvas-chat-photo", job["id"])
             return json.dumps(
                 {
@@ -1657,6 +1689,7 @@ class PersonaCanvasPlugin(Star):
             if job and (self.storage.job(job["id"]) or {}).get("status") == "queued":
                 self.storage.update_job(job["id"], {"status": "failed", "error": self._error(exc)})
             reason = self._error(exc)
+            outcome["reason"] = reason
             self.storage.record_action(
                 {
                     "kind": "decision",
@@ -1684,6 +1717,8 @@ class PersonaCanvasPlugin(Star):
         finally:
             if lease:
                 self.storage.release_asset(lease)
+            if not outcome["queued"]:
+                self._release_claim(event, outcome["reason"])
 
     def _timeouts(self, provider, options=None):
         provider_timeout = max(5, min(600, int(getattr(provider, "config", {}).get("timeout", 180))))
@@ -2435,6 +2470,7 @@ class PersonaCanvasPlugin(Star):
                 if pending and is_confirmation(text) and pending.get("request_kind") == "photo":
                     duplicate = self._bind_pending(env, candidate["id"], pending)
                     if duplicate:
+                        self._release_claim(event, "该请求已有任务 " + duplicate + "，不再重复生成")
                         return {**decision, "sent": False, "job_id": duplicate, "reused": True}
                 job = await self._generate_job(
                     env,
@@ -2454,6 +2490,7 @@ class PersonaCanvasPlugin(Star):
             except Exception as exc:
                 if (self.storage.job(candidate["id"]) or {}).get("status") == "queued":
                     self.storage.update_job(candidate["id"], {"status": "failed", "error": self._error(exc)})
+                self._release_claim(event, self._error(exc), status="failed")
                 raise
             finally:
                 if lease:
@@ -2965,6 +3002,8 @@ class PersonaCanvasPlugin(Star):
                 "reference_assets": env.get("approved_reference_assets", []),
                 "reference_source": reference_source,
                 "request_basis": env.get("request_basis", {}),
+                # A chat retry sends under the delivery reserved for this message.
+                "delivery_key": _extra(event, "delivery_key", "") if event is not None else "",
             },
             event=event,
             previous=retry_old,

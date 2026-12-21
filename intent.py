@@ -57,6 +57,10 @@ def state_patch(value: Any) -> dict[str, str]:
     return {key: str(value[key]).strip()[:600] for key in STATE_KEYS if key in value and isinstance(value[key], str)}
 
 
+# Lookahead: an image word follows within the same clause ("生成一张图", not "生成一份文件").
+_IMAGE_CUE = r"(?=[^，。！？,!?\n]{0,8}(?:张|幅|图|照|像|画|自拍))"
+
+
 def photo_request(text: str, pending: dict | None = None) -> bool:
     text = message_text(text)
     if not text:
@@ -89,12 +93,13 @@ def photo_request(text: str, pending: dict | None = None) -> bool:
         clean,
     ):
         return True
-    if re.search(r"(?:给我|帮我|发我|让我看看|我想看|我想要).{0,30}(?:拍|画|生成|照片|自拍|图片)", clean):
+    # "生成"/"发" also cover documents and messages; count them only with an image cue.
+    if re.search(r"(?:给我|帮我|发我|让我看看|我想看|我想要).{0,30}(?:拍|画|生成" + _IMAGE_CUE + r"|照片|自拍|图片)", clean):
         return True
     if re.search(r"(?:能不能|可以|能|愿意).{0,12}(?:拍|画|生成|发).{0,12}(?:张|幅|照片|图片|自拍|图)", clean):
         return True
     if re.search(
-        r"(?:^|[，。！？,!?:：])\s*(?:请|麻烦|帮我|给我|你|再|就这样)?\s*(?:拍|画|生成|发)(?:一|两|几|张|个|幅|下|只|条|座|片)",
+        r"(?:^|[，。！？,!?:：])\s*(?:请|麻烦|帮我|给我|你|再|就这样)?\s*(?:拍|画|(?:生成|发)" + _IMAGE_CUE + r")(?:一|两|几|张|个|幅|下|只|条|座|片)",
         clean,
     ):
         return True
