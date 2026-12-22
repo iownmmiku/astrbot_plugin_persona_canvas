@@ -180,7 +180,10 @@ async def create_preview(directory: Path, *, port: int = PORT, decision: str = "
             instance = PreviewProvider(selected, dict(provider_config), delay)
             providers[selected] = instance
             return instance
-        plugin._provider = provider
+        def probe(body):
+            draft = body.get("config")
+            return PreviewProvider(draft.get("name") or "draft", dict(draft), delay) if isinstance(draft, dict) else provider(body.get("name"))
+        plugin._provider, plugin._probe_provider = provider, probe
         plugin.preview_providers = providers
         plugin.preview_context = context
         # Create the private target through the actual scheduler observation path.

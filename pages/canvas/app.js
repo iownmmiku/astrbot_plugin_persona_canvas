@@ -2074,6 +2074,16 @@ async function savedProvider() {
   if (dirty.has("provider-form")) throw new Error("接口有未保存修改，请先保存后测试");
   return name;
 }
+// Models are listed before one can be chosen, and saving needs a model: these
+// requests send the form as it is now, and nothing is saved.
+async function probeProvider(route, extra = {}) {
+  const config = readProvider(),
+    provider = selection.provider;
+  if (!config.endpoint) throw new Error("请先填写接口地址");
+  const result = await api(route, "POST", { name: config.name, config, ...extra });
+  if (selection.provider !== provider) throw new Error("读取期间切换了接口，请重新操作");
+  return result;
+}
 
 document.querySelectorAll("[data-page]").forEach((el) => el.addEventListener("click", () => setPage(el.dataset.page)));
 document.querySelectorAll("[data-goto]").forEach((el) => el.addEventListener("click", () => setPage(el.dataset.goto)));
@@ -2218,7 +2228,7 @@ bind("delete-provider", async () => {
   }
 });
 bind("list-image-models", async () => {
-  const result = await api("image/models", "POST", { name: await savedProvider() });
+  const result = await probeProvider("image/models");
   const models = result.models || result.items || [];
   $("image-model-options").replaceChildren(
     ...models.map((m) => {
@@ -2227,16 +2237,23 @@ bind("list-image-models", async () => {
       return el;
     }),
   );
+  const summary =
+    result.automatic === false
+      ? ""
+      : models.length
+        ? `已读取 ${models.length} 个模型，可在“模型”输入框中选择，选好后保存接口。`
+        : "接口没有返回模型，请手动填写模型名。";
   testResult("provider-test-result", {
     ok: true,
-    message:
-      result.note ||
-      result.message ||
-      `已读取 ${models.length} 个模型${result.automatic === false ? "；这些是建议项，以测试结果为准" : ""}。可从模型输入框选择或手动填写。`,
+    message: [summary, result.note || result.message].filter(Boolean).join("") || "这些是建议项，以测试结果为准。",
   });
+  if (models.length && !value("v-model")) {
+    notice(summary || "请在“模型”输入框中选择模型");
+    $("v-model").focus();
+  }
 });
 bind("test-image-connection", async () => {
-  const result = await api("image/test", "POST", { name: await savedProvider(), generate_image: false });
+  const result = await probeProvider("image/test", { generate_image: false });
   testResult("provider-test-result", result);
 });
 bind("test-image-generation", async () => {

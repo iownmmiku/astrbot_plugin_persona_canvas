@@ -30,6 +30,7 @@ async def run(node):
                 instance.generate = count
                 return instance
             current._provider = provider
+            current._probe_provider = lambda body: provider(body.get("name"))
             current.qa_control = control
 
         async def reopen():

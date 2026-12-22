@@ -102,6 +102,7 @@ async function main() {
           }
           if (route === "settings") { for (const [key, patch] of Object.entries(body)) data.state.settings[key] = { ...data.state.settings[key], ...patch }; return { ok: true }; }
           if (route === "targets") { const current = data.targets.items.find(item => item.umo === body.umo); if (body.action === "save") Object.assign(current, body.patch); return structuredClone(current || {}); }
+          if (route === "image/models" && window.__modelList) return { models: window.__modelList, automatic: true, note: "" };
           if (route === "image/models") return { models: [data.providers.items.find(item => item.name === body.name)?.model], note: "显示当前工作流名称，不请求云端模型列表" };
           if (route === "generate") return { job_id: "offline-generated-job" };
           return {};
@@ -212,6 +213,25 @@ async function main() {
     await get("test-image-generation").click(); await page.waitForFunction(() => !document.getElementById("test-image-generation").disabled);
     assert.match(await get("provider-test-result").innerText(), /离线桥接传输失败/); assert.doesNotMatch(await get("provider-test-result").innerText(), /正在生成测试图/);
     await page.evaluate(() => { window.__testTransportFailure = false; window.__testResponse = null; });
+
+    // A new interface has no model yet: listing models must not require saving.
+    const providerSaves = await page.evaluate(() => window.__canvasCalls.filter(call => call.route === "providers").length);
+    await get("new-provider").click();
+    await get("list-image-models").click(); await page.waitForFunction(() => document.getElementById("notice").textContent.includes("请先填写接口地址"));
+    await get("v-name").fill("draft-relay"); await get("v-endpoint").fill("https://offline.invalid"); await get("v-key").fill("typed-offline-key");
+    await page.evaluate(() => { window.__modelList = ["draft-image-a", "draft-image-b"]; });
+    await get("list-image-models").click(); await page.waitForFunction(() => document.querySelectorAll("#image-model-options option").length === 2);
+    const listed = await lastPost("image/models");
+    assert.equal(listed.config.endpoint, "https://offline.invalid"); assert.equal(listed.config.api_key, "typed-offline-key"); assert.equal(listed.config.model, "");
+    assert.match(await get("provider-test-result").innerText(), /已读取 2 个模型/);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "v-model", "读取后定位到模型输入框");
+    assert.equal(await get("v-key").inputValue(), "typed-offline-key", "获取模型不得清空未保存的内容");
+    await get("test-image-connection").click(); await page.waitForFunction(() => !document.getElementById("test-image-connection").disabled);
+    const probed = await lastPost("image/test"); assert.equal(probed.generate_image, false); assert.equal(probed.config.name, "draft-relay");
+    await get("test-image-generation").click(); await page.waitForFunction(() => document.getElementById("notice").textContent.includes("请先保存这个绘画接口"));
+    assert.equal(await page.evaluate(() => window.__canvasCalls.filter(call => call.route === "providers").length), providerSaves, "获取模型与测试连接不得保存接口");
+    await get("restore-provider").click(); await page.evaluate(() => { window.__modelList = null; });
+    await get("provider-list").getByRole("button", { name: /^default/ }).click();
 
     await page.locator("[data-page='active']").click();
     assert.equal(await get("target-form").isVisible(), true, "聊天页默认显示聊天目标");

@@ -50,7 +50,7 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.24"
+VERSION = "0.5.25"
 SESSION_LIST_LIMIT = 50
 CONTENT_RETRY_REASON = (
     "这次画面已被上游内容审核拒绝，不能重试，也不要改写或弱化描述后再提交；请直接告诉用户这张不能拍"
@@ -2737,13 +2737,28 @@ class PersonaCanvasPlugin(Star):
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
 
+    def _probe_provider(self, body):
+        """Provider for listing models or testing the connection.
+
+        Both come before a model can be chosen, so a missing model is fine.
+        ``config`` is the console form as typed; it is used once and not stored.
+        """
+        if isinstance(body.get("config"), dict):
+            name, config = self._provider_candidate(body["config"])
+            return provider_from_config(name or "未保存接口", config)
+        name = str(body.get("name") or self.storage.settings.get("default_provider") or "default")
+        config = self.storage.settings["providers"].get(name)
+        if not isinstance(config, dict):
+            raise ProviderError("找不到指定的生图接口，请在模型接口页配置")
+        return provider_from_config(name, config)
+
     async def _image_models(self, body):
-        return await self._provider(body.get("name")).list_models()
+        return await self._probe_provider(body).list_models()
 
     async def _image_test(self, body):
-        provider = self._provider(body.get("name"))
         if not body.get("generate_image"):
-            return await provider.test_connection()
+            return await self._probe_provider(body).test_connection()
+        provider = self._provider(body.get("name"))
         prompt = str(body.get("prompt") or "simple blue flower on white background")
         options = copy.deepcopy(self.storage.settings["generation"])
         effective = self._timeouts(provider, options)[2]
@@ -2906,10 +2921,12 @@ class PersonaCanvasPlugin(Star):
         self.storage.delete_persona(str(body.get("id") or ""))
         return await self.web_personas()
 
-    async def web_save_provider(self, body):
+    def _provider_candidate(self, body):
+        """Console form merged over the saved interface of the same name.
+
+        Blank or redacted secrets keep their saved values. Nothing is stored.
+        """
         name = str(body.get("name") or "").strip()
-        if not re.fullmatch(r"[\w.-]{1,80}", name):
-            raise ValueError("接口名称请使用字母、数字、汉字、点、下划线或短横线")
         allowed = {
             "kind",
             "endpoint",
@@ -2962,10 +2979,16 @@ class PersonaCanvasPlugin(Star):
             raise ValueError("reset_option_fields 必须为开关值")
         if body.get("reset_option_fields"):
             candidate.pop("option_fields", None)
+        if body.get("clear_api_key"):
+            candidate["api_key"] = ""
+        return name, candidate
+
+    async def web_save_provider(self, body):
+        name, candidate = self._provider_candidate(body)
+        if not re.fullmatch(r"[\w.-]{1,80}", name):
+            raise ValueError("接口名称请使用字母、数字、汉字、点、下划线或短横线")
         provider_from_config(name, candidate).validate_config()
         self.storage.settings["providers"][name] = candidate
-        if body.get("clear_api_key"):
-            self.storage.settings["providers"][name]["api_key"] = ""
         if body.get("set_default"):
             self.storage.settings["default_provider"] = name
         self.storage.save_settings()
