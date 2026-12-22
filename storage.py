@@ -110,6 +110,8 @@ DEFAULT_SETTINGS = {
         "max_history": 100,
         "max_concurrency": 2,
         "timeout_sec": 180,
+        # Chat delivery only: the stored original is never converted.
+        "send_format": "jpeg",
     },
 }
 JOB_STATUSES = frozenset(
@@ -570,6 +572,7 @@ class Storage:
                     if session.get("persona_id") == persona_id:
                         replacement = self._new_session(row["umo"], "default")
                         replacement["revision"] = int(session.get("revision", 0)) + 1
+                        replacement["neutral_saves"] = int(session.get("neutral_saves", 0))
                         self._write_session(replacement)
             self.personas = updated
             # Moderation and other collaborators may retain this facade object.
@@ -586,6 +589,7 @@ class Storage:
             "pending": None,
             "last_context": [],
             "revision": 0,
+            "neutral_saves": 0,
             "updated_at": time.time(),
         }
 
@@ -621,11 +625,18 @@ class Storage:
             value = self._new_session(umo, wanted)
             if existing:
                 value["revision"] = int(existing.get("revision", 0)) + 1
+                value["neutral_saves"] = int(existing.get("neutral_saves", 0))
             with self._db:
                 self._write_session(value)
             return copy.deepcopy(value)
 
-    def save_session(self, umo: str, value: dict[str, Any]) -> dict[str, Any]:
+    def save_session(self, umo: str, value: dict[str, Any], *, neutral: bool = False) -> dict[str, Any]:
+        """Replace a session if the caller's revision is still current.
+
+        ``neutral`` marks saves that nobody asked for as a new look or new
+        conditions (an expired pose, a finished photo). They still advance the
+        revision for conflict checks, but do not outdate photos on their way.
+        """
         if not isinstance(value, dict):
             raise StorageError("会话状态必须是对象")
         umo = _safe_text(umo, 1000)
@@ -655,6 +666,7 @@ class Storage:
                 if item.get("last_image"):
                     self.asset(str(item["last_image"]))
                 item["revision"], item["updated_at"] = int(current["revision"]) + 1, time.time()
+                item["neutral_saves"] = int(current.get("neutral_saves", 0)) + bool(neutral)
                 self._write_session(item)
                 self._db.commit()
                 return copy.deepcopy(item)
@@ -770,6 +782,7 @@ class Storage:
                 pending["execution_job_id"] = job_id
                 session["pending"] = pending
                 session["revision"] = int(session.get("revision", 0)) + 1
+                session["neutral_saves"] = int(session.get("neutral_saves", 0)) + 1
                 session["updated_at"] = time.time()
                 self._write_session(session)
                 # Record the agreement on the job in the same transaction.
@@ -862,6 +875,7 @@ class Storage:
                 if request_id:
                     pending["execution_job_id"] = new_job_id
                     session["revision"] = int(session.get("revision", 0)) + 1
+                    session["neutral_saves"] = int(session.get("neutral_saves", 0)) + 1
                     session["updated_at"] = now
                     self._write_session(session)
                 self._db.commit()

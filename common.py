@@ -23,6 +23,16 @@ RESOLUTIONS = {"1K": 1024, "2K": 2048, "4K": 4096}
 DEFAULT_RESOLUTION = "1K"
 
 
+# Emotion tags that other plugins resolve in normal replies. Captions and direct
+# messages skip that step, so the raw tag would be shown to the user.
+_EMOTION_TAG = re.compile(r"[ \t]*&&(?:meme:[0-9a-fA-F]{12,64}(?:&&)?|[\w-]{1,30}&&)")
+
+
+def without_emotion_tags(text: Any) -> str:
+    """Drop ``&&shy&&`` style tags; other uses of ``&&`` stay unchanged."""
+    return _EMOTION_TAG.sub("", str(text or "")).strip()
+
+
 def aspect_ratio(value: Any) -> str:
     """Normalise a chosen ratio such as ``16:9`` or ``3：4`` to a supported one.
 

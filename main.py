@@ -24,10 +24,11 @@ from .common import (
     apply_canvas,
     redact_text,
     secret_key,
+    without_emotion_tags,
     zone,
 )
 from .dialogue import Dialogue, field, maybe_await
-from .delivery import delivery_guard, local_delivery_guard
+from .delivery import delivery_guard, delivery_jpeg, local_delivery_guard
 from .companion import (
     REQUIREMENT_KEYS,
     apply_state,
@@ -38,6 +39,7 @@ from .companion import (
     requirements,
     semantic_request_error,
     valid_pending,
+    visual_revision,
 )
 from .intent import Intent, message_text, photo_request, prompt_bundle, state_patch, state_request
 from .moderation import Moderation
@@ -48,10 +50,10 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.23"
+VERSION = "0.5.24"
 SESSION_LIST_LIMIT = 50
 CONTENT_RETRY_REASON = (
-    "原描述刚被上游内容审核拒绝，原样重拍仍会被拒；请改写描述后用 persona_canvas_photo 重新拍摄，或向用户说明"
+    "这次画面已被上游内容审核拒绝，不能重试，也不要改写或弱化描述后再提交；请直接告诉用户这张不能拍"
 )
 INTENT_MODES = {"persona": "persona_selfie", "scene": "scene", "edit": "image_edit"}
 
@@ -122,6 +124,7 @@ SETTINGS_RULES = {
         "max_history": ("int", 1, 5000),
         "max_concurrency": ("int", 1, 16),
         "timeout_sec": ("int", 5, 600),
+        "send_format": ("choice", {"jpeg", "original"}, "聊天发送格式应为 jpeg 或 original"),
     },
     "active": {
         "enabled": ("bool",),
@@ -210,9 +213,23 @@ def _checked_setting(key, value, rule, providers):
 
 
 _TEMP_PART_WARNED = False
-# Words that may concern a picture or appearance; such turns get the full
-# photo rules. Broad on purpose: a false hit only costs a longer prompt.
-_IMAGE_TOPIC = re.compile(r"照|拍|图|画|穿|换|衣|裙|装|扮|发型|样子|看看|自拍|发我|长什么")
+# Wording about pictures or appearance; such turns get the full photo rules.
+# Everyday phrases that only share a character (看看日志、换个端口、中英对照、
+# 安装) keep the brief rules, which still allow every photo tool.
+_IMAGE_TOPIC = re.compile(
+    "|".join(
+        (
+            r"照片|相片|自拍|合照|拍照|写真|[全半]身|照(?:呢|嘞)",
+            r"拍(?:[一几两张个套给了完好出全近远你我]|下来)",
+            r"图(?:片|呢|嘞)|[发生出看画修改张幅这那美原考]图(?!书|标|谱|层|灵)",
+            r"[插绘]画|绘图|(?<![动漫])画(?:[一几两个张幅你我她他得的画完好出])",
+            r"穿(?![越透插山帮梭孔刺])|衣|裙|裤|袜|[泳睡女男]装|制服|旗袍|(?i:jk)|装扮|打扮|化妆",
+            r"换(?:上|成|好|装|[一几]?[身套件]|个?(?:姿势|造型|发型|表情|角度))|发型|姿势",
+            r"什么样子|长什么样|[你她他]的?样子|看看[你她他](?!的?(?:们|日志|配置|电脑))",
+            r"[让给]我看看?(?=[，。！？!?~～…\s]|$)|发我看",
+        )
+    )
+)
 # A follow-up within this window ("没收到"、"再来一张") still needs full rules.
 RECENT_PHOTO_SEC = 1800
 
@@ -352,7 +369,8 @@ class PersonaCanvasPlugin(Star):
             return
         # Notes feed the model's photo records. Skip rewrites that change none
         # of its status fields; the job itself always keeps the full trace.
-        signature = (job["status"], job.get("phase", ""), job.get("error", ""), job.get("notification_state", ""))
+        error = job.get("error") or (job.get("delivery_note") if job.get("delivery_blocked") else "") or ""
+        signature = (job["status"], job.get("phase", ""), error, job.get("notification_state", ""))
         if self._noted.get(job["id"]) == signature:
             return
         self._noted[job["id"]] = signature
@@ -374,7 +392,7 @@ class PersonaCanvasPlugin(Star):
                 "request_basis": job.get("request_basis", {}),
                 "request_summary": job.get("request_summary", {}),
                 "mode": job.get("mode"),
-                "error": job.get("error", ""),
+                "error": error,
                 "trace": job.get("trace", []),
             },
             "photo:" + job["id"],
@@ -430,8 +448,13 @@ class PersonaCanvasPlugin(Star):
         return failed
 
     async def _notify_photo_failure(self, job, *, event=None):
-        """Notify independently of the original event, retaining uncertain sends."""
+        """Notify independently of the original event, retaining uncertain sends.
+
+        A finished photo that was held back is announced too: otherwise the
+        user keeps waiting for a picture that will never arrive.
+        """
         current = self.storage.job(job["id"]) or job
+        blocked = bool(current.get("status") == "succeeded" and current.get("delivery_blocked"))
         if (
             self._closing
             or current.get("cancel_requested")
@@ -439,7 +462,9 @@ class PersonaCanvasPlugin(Star):
             or current.get("notification_state") in {"sending", "accepted", "failed", "uncertain"}
         ):
             return current
-        if current.get("status") not in {"failed", "delivery_failed", "uncertain"}:
+        if current.get("status") not in {"failed", "delivery_failed", "uncertain"} and not blocked:
+            return current
+        if blocked and not self._integration_enabled():
             return current
         context_send = getattr(self.context, "send_message", None)
         event_send = getattr(event, "send", None)
@@ -451,6 +476,9 @@ class PersonaCanvasPlugin(Star):
         message = str(current.get("error") or "照片任务未完成")
         if current.get("status") == "failed":
             message = "这次照片没能完成：" + message
+        elif blocked:
+            note = str(current.get("delivery_note") or "发送前检查未通过")
+            message = "照片已经生成，但没有发出：" + note + "。需要的话请按现在的要求重新提出拍照。"
         # Persist before awaiting: duplicate failure handlers must not send twice.
         self.storage.update_job(
             current["id"], {"notification_state": "sending", "notification_channel": channel, "notification_error": ""}
@@ -500,6 +528,8 @@ class PersonaCanvasPlugin(Star):
     def _prepare_request(self, env, text, *, explicit=False):
         pending = env["session"].get("pending") or {}
         if pending and not valid_pending(pending, env):
+            if self._pending_executing(env, pending):
+                return  # Agreed in time; the photo being made still owns them.
             session = self.storage.read_session(env["key"])
             if not session or session.get("persona_id") != env["persona"]["id"]:
                 return
@@ -535,6 +565,19 @@ class PersonaCanvasPlugin(Star):
         )
         env["session"] = self.storage.save_session(env["key"], session)
         return session["pending"]
+
+    def _photo_in_flight(self, env, job_id=""):
+        """Whether this session is still making or sending a photo (or that one)."""
+        for identifier in [job_id] if job_id else list(self._job_tasks):
+            job = (self.storage.job(identifier) or {}) if identifier in self._job_tasks else {}
+            if job.get("session_key") == env["key"] and job.get("status") in CANCELLABLE_JOB_STATUSES | {"sending"}:
+                return True
+        return False
+
+    def _pending_executing(self, env, pending):
+        """Whether agreed conditions belong to a photo that is on its way."""
+        job_id = str((pending or {}).get("execution_job_id") or "")
+        return bool(job_id) and self._photo_in_flight(env, job_id)
 
     async def _cancel_job(self, job_id):
         job = self.storage.job(job_id)
@@ -959,7 +1002,11 @@ class PersonaCanvasPlugin(Star):
         except Exception as exc:
             current = self.storage.job(job_id) or {}
             self._fail_job(job_id, exc)
-            if current.get("delivery_key") and current.get("status") not in {"uncertain", "delivery_failed"}:
+            if (
+                current.get("delivery_key")
+                and current.get("status") not in {"uncertain", "delivery_failed"}
+                and not current.get("delivery_blocked")
+            ):
                 self.storage.update_delivery(current["delivery_key"], {"status": "failed", "error": self._error(exc)})
             if event is not None:
                 await self._notify_photo_failure(self.storage.job(job_id), event=event)
@@ -1025,6 +1072,7 @@ class PersonaCanvasPlugin(Star):
         if (
             self.storage.settings["integration"].get("mode") != "native_tools"
             and env["session"].get("pending")
+            and not self._pending_executing(env, env["session"].get("pending"))
             and not self._eligible(_text(event), env)
             and not state_request(_text(event), env["session"].get("pending"))
         ):
@@ -1075,9 +1123,14 @@ class PersonaCanvasPlugin(Star):
         if not session or session.get("persona_id") != env["persona"]["id"]:
             return
         pending = session.get("pending") or {}
+        # "再等一下好吗" while a photo is on its way is not a new condition.
+        # Real changes still go through persona_canvas_conditions/control.
+        in_flight = self._photo_in_flight(env)
         if self._eligible(_text(event), env) or state_request(_text(event), pending):
             status = (
-                "refuse"
+                "chat"
+                if in_flight
+                else "refuse"
                 if re.search(r"不想拍|不愿意拍|不拍了|不能拍|拒绝", text)
                 else "ask"
                 if re.search(r"可以吗|行吗|好吗|好不好|要不要|愿意吗", text)
@@ -1087,7 +1140,9 @@ class PersonaCanvasPlugin(Star):
                 {"stage": "request", "status": "ok"},
                 {"stage": "role", "status": status, "detail": "标签依据回复文本归纳，不代表已执行拍摄"},
             ]
-            if status == "chat" and self._eligible(_text(event), env):
+            if in_flight:
+                trace.append({"stage": "tool", "status": "ok", "detail": "已有照片任务进行中，本轮没有另建任务"})
+            elif status == "chat" and self._eligible(_text(event), env):
                 status = "no_tool"
                 trace.append(
                     {
@@ -1113,6 +1168,7 @@ class PersonaCanvasPlugin(Star):
         if (
             not native
             and pending
+            and not self._pending_executing(env, pending)
             and not self._eligible(_text(event), env)
             and not state_request(_text(event), pending)
         ):
@@ -1123,6 +1179,8 @@ class PersonaCanvasPlugin(Star):
             if pending:
                 session["pending"] = {}
                 self.storage.save_session(env["key"], session)
+        elif in_flight:
+            return
         elif (
             not pending
             and (self._eligible(_text(event), env) or state_request(_text(event), pending))
@@ -1480,7 +1538,7 @@ class PersonaCanvasPlugin(Star):
             if (
                 not session
                 or session.get("persona_id") != env["persona"]["id"]
-                or session.get("revision") != env["session"].get("revision")
+                or visual_revision(session) != visual_revision(env["session"])
             ):
                 return json.dumps({"ok": False, "reason": "会话状态或条件已改变，请重新判断"}, ensure_ascii=False)
             apply_state(session, patch, self.storage.settings)
@@ -2011,7 +2069,7 @@ class PersonaCanvasPlugin(Star):
             "negative_prompt": negative,
             "request_prompt": prompt,
             "raw": raw,
-            "caption": caption,
+            "caption": without_emotion_tags(caption),
             "state_patch": patch,
             "provider": provider.name,
             "reference_asset": reference_name,
@@ -2026,8 +2084,11 @@ class PersonaCanvasPlugin(Star):
         }
         job_data.update(
             identity={name: env.get(name, "") for name in ("astro_id", "cid")},
-            delivery_revision=env["session"].get("revision", 0),
-            delivery_pending_id=(env["session"].get("pending") or {}).get("request_id", ""),
+            delivery_revision=visual_revision(env["session"]),
+            # Conditions this drawing ignores must not decide whether it is sent.
+            delivery_pending_id=None
+            if env.get("pending_ignored")
+            else (env["session"].get("pending") or {}).get("request_id", ""),
         )
         # The opening steps are recorded with the job data in a single write.
         basis = ((self.storage.job(job_id) or {}) if job_id else {}).get("request_basis") or {}
@@ -2126,7 +2187,7 @@ class PersonaCanvasPlugin(Star):
                         and source != "reply_image"
                         and session
                         and session.get("persona_id") == persona["id"]
-                        and session.get("revision", 0) == env["session"].get("revision", 0)
+                        and visual_revision(session) == visual_revision(env["session"])
                     )
                     if state_committed:
                         if mode == "persona":
@@ -2136,7 +2197,8 @@ class PersonaCanvasPlugin(Star):
                         # conditions leaves them for the role's own photo.
                         if not env.get("pending_ignored"):
                             session["pending"] = {}
-                        session = self.storage.save_session(env["key"], session)
+                        # Finishing one photo must not outdate another in progress.
+                        session = self.storage.save_session(env["key"], session, neutral=True)
                         env["session"] = session
                 done = {
                     "status": "succeeded",
@@ -2153,8 +2215,10 @@ class PersonaCanvasPlugin(Star):
                     done.update(delivery_blocked=True, delivery_note=guard_reason)
                 if state_committed:
                     done.update(
-                        delivery_revision=session.get("revision", 0),
-                        delivery_pending_id=(session.get("pending") or {}).get("request_id", ""),
+                        delivery_revision=visual_revision(session),
+                        delivery_pending_id=None
+                        if env.get("pending_ignored")
+                        else (session.get("pending") or {}).get("request_id", ""),
                     )
                 job = self._trace_job(
                     job["id"],
@@ -2175,7 +2239,7 @@ class PersonaCanvasPlugin(Star):
                         "ok": True,
                         "job_id": job["id"],
                         "image": "/assets/" + asset.name,
-                        "caption": caption,
+                        "caption": job.get("caption", ""),
                         "prompt": positive,
                         "negative_prompt": negative,
                         "request_summary": job["request_summary"],
@@ -2220,8 +2284,25 @@ class PersonaCanvasPlugin(Star):
             if quota_token is not None:
                 self.moderation.finish(user_key, success=success, token=quota_token)
 
+    async def _delivery_image(self, name):
+        """Asset name to send: a smaller JPEG copy when enabled, else the original.
+
+        Nothing references the copy, so asset cleanup removes it after an hour.
+        """
+        if self.storage.settings["generation"].get("send_format", "jpeg") != "jpeg":
+            return name
+        try:
+            data = await asyncio.to_thread(delivery_jpeg, self.storage.asset(name))
+            return (await asyncio.to_thread(self.storage.save_asset, data, "jpg")).name if data else name
+        except Exception as exc:
+            # The send path reports a missing original; other failures only cost speed.
+            logger.warning("[随想画卷] 发送副本转换失败，改用原图：%s", self._error(exc))
+            return name
+
     async def _send_job(self, job, *, event=None, umo=""):
         self._track_current()
+        # Encode first, so nothing slow sits between the final checks and sending.
+        image_name = await self._delivery_image(job.get("asset"))
         current = self.storage.job(job["id"])
         if current.get("cancel_requested") or current.get("status") == "cancelled":
             raise asyncio.CancelledError()
@@ -2248,9 +2329,10 @@ class PersonaCanvasPlugin(Star):
         channel = "context" if use_context else "event"
         try:
             chain = MessageChain()
-            if job.get("caption"):
-                chain.message(job["caption"] + "\n")
-            chain.file_image(str(self.storage.asset(job["asset"])))
+            caption = without_emotion_tags(job.get("caption"))
+            if caption:
+                chain.message(caption + "\n")
+            chain.file_image(str(self.storage.asset(image_name)))
         except Exception as exc:
             self._photo_note(
                 self._trace_job(
@@ -2509,6 +2591,7 @@ class PersonaCanvasPlugin(Star):
                 "delivery_evidence": delivered.get("delivery_evidence", ""),
             }
         session = self.storage.read_session(env["key"])
+        before = copy.deepcopy(session)
         if action == "ask":
             session["pending"] = pending_request(
                 env,
@@ -2526,9 +2609,10 @@ class PersonaCanvasPlugin(Star):
             agreed = state_patch((session.get("pending") or {}).get("requirements")) if is_confirmation(text) else {}
             apply_state(session, {**decision["state_patch"], **agreed}, self.storage.settings)
             session["pending"] = {}
-        elif action == "refuse":
+        elif action == "refuse" and not self._pending_executing(env, session.get("pending")):
             session["pending"] = {}
-        env["session"] = self.storage.save_session(env["key"], session)
+        # Plain chat changes nothing here; saving it would outdate a photo in progress.
+        env["session"] = self.storage.save_session(env["key"], session) if session != before else session
         if event and action != "skip":
             await event.send(MessageChain().message(decision["reply"]))
             await self.dialogue.remember(env, text, decision["reply"])
@@ -2577,7 +2661,8 @@ class PersonaCanvasPlugin(Star):
             return
         self._prepare_request(env, _text(event))
         if not self._eligible(_text(event), env) and not state_request(_text(event), env["session"].get("pending")):
-            if env["session"].get("pending"):
+            pending = env["session"].get("pending")
+            if pending and not self._pending_executing(env, pending):
                 env["session"]["pending"] = {}
                 self.storage.save_session(env["key"], env["session"])
             return

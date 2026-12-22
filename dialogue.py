@@ -6,7 +6,7 @@ import copy
 import inspect
 import json
 import time
-from .intent import BRIEF_RULES, DECISION_RULES, STATE_ONLY_NOTE, validated_decision
+from .intent import BRIEF_RULES, CONTENT_BOUNDARY, DECISION_RULES, STATE_ONLY_NOTE, validated_decision
 from .companion import expire_state
 from .temporal import time_brief
 
@@ -105,7 +105,7 @@ class Dialogue:
         key = f"{umo}::conversation:{cid}" if cid else umo
         session = self.storage.session(key, persona["id"])
         if expire_state(session, persona, self.storage.settings):
-            session = self.storage.save_session(key, session)
+            session = self.storage.save_session(key, session, neutral=True)
         persona["state"] = copy.deepcopy(session.get("state") or persona.get("state") or {})
         if not cid:
             history = session.get("last_context") or history
@@ -126,16 +126,36 @@ class Dialogue:
             "system": system,
         }
 
+    @staticmethod
+    def _photo_record(item: dict, *, latest: bool) -> dict:
+        """Status plus a short description of one photo.
+
+        Follow-ups ("换个角度再来一张") concern the latest photo, so only that
+        one keeps its look and agreed conditions. Empty fields are left out.
+        """
+        summary, limit = str(item.get("summary") or "").strip(), 400 if latest else 80
+        record = {
+            "status": item.get("status"),
+            "mode": item.get("mode"),
+            "updated_at": int(float(item.get("updated_at") or 0)),
+            "summary": summary if len(summary) <= limit else summary[:limit] + "…",
+            "error": str(item.get("error") or "")[:200],
+        }
+        if latest:
+            record["visual_state"] = {k: v for k, v in (item.get("visual_state") or {}).items() if v}
+            record["requirements"] = {
+                k: v for k, v in (item.get("requirements") or {}).items() if v and k != "notes"
+            }
+        return {k: v for k, v in record.items() if v}
+
     def visual_data(self, env: dict) -> dict:
         persona, session = env["persona"], env["session"]
-        photos = [
-            {
-                k: item.get(k)
-                for k in ("status", "summary", "visual_state", "requirements", "error", "mode", "updated_at")
-            }
+        records = [
+            item
             for item in self.storage.recent_actions(env["key"], 50)
             if item.get("kind") == "photo" and item.get("persona_id") == persona["id"]
         ][:4]
+        photos = [self._photo_record(item, latest=index == 0) for index, item in enumerate(records)]
         return {
             "name": persona.get("name"),
             "appearance": persona.get("positive_prompt"),
@@ -213,6 +233,7 @@ class Dialogue:
             + actions
             + '","reply":"对用户说的话","prompt":"完整照片/绘图描述","state_patch":{"outfit":"","pose":"","expression":"","scene":""},"requirements":{"outfit":"","camera":"","pose":"","scene":"","avoid":""},"needs_reference":false,"aspect_ratio":"2:3"}。state_patch仅填写确实改变的字段。生成照片或绘图时按构图在 aspect_ratio 选择 1:1、2:3、3:2、3:4、4:3、4:5、5:4、9:16、16:9、21:9 之一，自拍和全身多用竖图，风景和多人场景多用横图；分辨率由插件设置决定。拒绝、询问和聊天不要给生成描述。不调用工具，不声称未生成或未发送的图片已经完成。'
         )
+        instruction += CONTENT_BOUNDARY + "照片被上游内容审核拒绝后不要重试或改写描述再提交，直接说明不能拍。"
         data = {
             "visual_profile": self.visual_data(env),
             "shooting_preferences": str(env["persona"].get("consent_prompt", "")),

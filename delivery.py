@@ -3,8 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import time
 from datetime import datetime
+
+from .companion import visual_revision
+
+# Smaller images gain little from a JPEG copy.
+JPEG_MIN_BYTES = 1_000_000
+
+
+def delivery_jpeg(path):
+    """A high-quality JPEG of a large opaque PNG, or None to send the original."""
+    from PIL import Image
+
+    size = path.stat().st_size
+    if size < JPEG_MIN_BYTES:
+        return None
+    with Image.open(path) as image:
+        if image.format != "PNG" or getattr(image, "n_frames", 1) > 1:
+            return None
+        if "transparency" in image.info or image.mode in {"RGBA", "LA", "PA"}:
+            if image.convert("RGBA").getextrema()[3][0] < 255:
+                return None
+        buffer = io.BytesIO()
+        # No optimize=True: Pillow then needs the whole file in one buffer and
+        # fails on very detailed pictures.
+        image.convert("RGB").save(
+            buffer, "JPEG", quality=95, subsampling=0, icc_profile=image.info.get("icc_profile")
+        )
+    return buffer.getvalue() if buffer.tell() < size * 0.8 else None
 
 
 async def delivery_guard(plugin, *, env=None, job=None):
@@ -67,8 +95,10 @@ def local_delivery_guard(plugin, *, env=None, job=None):
     session = plugin.storage.read_session(key) if key else None
     if key and (not session or session.get("persona_id") != persona_id):
         return "视觉角色或会话已改变，旧内容不再发送"
-    expected_revision = current_job.get("delivery_revision") if job else (env or {}).get("session", {}).get("revision")
-    if session and expected_revision is not None and session.get("revision", 0) != expected_revision:
+    expected_revision = current_job.get("delivery_revision")
+    if not job:
+        expected_revision = visual_revision(env["session"]) if (env or {}).get("session") else None
+    if session and expected_revision is not None and visual_revision(session) != expected_revision:
         return "视觉状态或拍摄条件已改变，旧内容不再发送"
     pending = (session or {}).get("pending") or {}
     expected_pending = (

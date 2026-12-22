@@ -1391,6 +1391,7 @@ function fillSettings() {
   set("d-concurrency", g.max_concurrency ?? 2);
   set("d-timeout", g.timeout_sec ?? 180);
   set("d-resolution", g.resolution || "1K");
+  set("d-send-format", g.send_format || "jpeg");
   for (const [id, key, fallback] of [
     ["d-steps", "steps", 28],
     ["d-scale", "scale", 5],
@@ -2456,6 +2457,7 @@ bindForm("settings-form", async () => {
       max_history: num("d-history"),
       max_concurrency: num("d-concurrency"),
       timeout_sec: num("d-timeout"),
+      send_format: value("d-send-format"),
     },
   });
   markDirty("settings-form", false);

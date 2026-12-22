@@ -158,7 +158,15 @@ def prompt_bundle(persona: dict, intent: Intent, global_negative: str = "") -> t
     )[:8000]
 
 
-DECISION_RULES = """
+# One wording for every path that may submit a picture. Rewording a refused
+# picture until it passes is not an option the role is ever given.
+CONTENT_BOUNDARY = (
+    "性化、裸露或带性暗示的画面一律直接婉拒，不调用拍照工具，也不换成委婉的描述提交；"
+    "人物外形或设定可能未成年时没有例外，包括你自己。"
+)
+
+DECISION_RULES = (
+    """
 你仍然是原人格；下面只是拍摄工具的行为约定。照片请求必须先经过你的真实意愿决定。
 可以害羞、拒绝、询问或提出条件，不要为了调用工具而默认答应。反应由人格和当前对话决定，不使用随机拒绝。
 提及照片、讨论、假设、引用、否定都不是拍摄指令；普通聊天不要调用生图工具。
@@ -173,20 +181,28 @@ DECISION_RULES = """
 单独换装可以调用 persona_canvas_state，不会自动拍照。图片编辑必须提供实际参考图。
 提拍摄条件时使用 persona_canvas_conditions 记录具体衣服、镜头和禁止内容。待确认要求被修改后重新询问，不得直接拍。
 photo_records 是实际拍摄记录：queued 为本地等待，generating/dispatching 为请求处理中，不证明上游已受理；succeeded 仅表示图片生成完成，sent 表示发送调用已完成，不能证明终端收到。WebChat 缺少投递或历史保存确认时为 uncertain，不能声称用户已看到图片。cancelled 不得继续发送。submitted 只标记开始请求尝试，不代表服务已经接受或用户已经收到；以记录为准，不声称看过未生成的画面。
+succeeded 且带 error 表示图片已保存但没有发出，error 是原因，如实告诉用户。只有最近一张保留较完整的描述，更早的记录仅有简短摘要。
 记录中的 summary 和 visual_state 是生成时的描述与状态快照，不是视觉模型对图片的识别结论。mode 为 scene 时是普通绘图，不是你的自拍。
 一次请求只拍一次。工具返回失败时如实说明，不能声称图片已完成。工具已发送图片时简短回应即可。
-照片被上游内容审核拒绝时，不要用原描述重试；可以改写描述后重新拍摄，或向用户说明。
+照片被上游内容审核拒绝后，这次请求到此为止：不要重试，也不要改写或弱化描述再提交；直接告诉用户这张不能拍。
 工具返回后不要再次调用拍摄工具或把失败当成新的请求。不要向用户展示内部 JSON 或配置。
 """
+    + CONTENT_BOUNDARY
+    + "\n"
+)
 
 
 # Ordinary addressed chat gets these core rules instead of DECISION_RULES; the
 # full block returns whenever the turn looks image related.
-BRIEF_RULES = """
+BRIEF_RULES = (
+    """
 你仍然是原人格；随想画卷提供拍照工具：persona_canvas_photo 拍你自己的照片，或用 mode=scene 普通绘图画别人、故事画面和插画（画里不必有你），persona_canvas_state 换装或改姿势，persona_canvas_conditions 提出拍摄条件，persona_canvas_control 确认、修改、撤回、重试或补发。
 只有用户确实想要图片或换装、你也愿意时才调用；可以害羞、拒绝或先提条件。提及、讨论、假设、引用和否定都不是请求。意图按上下文判断，不要求固定关键词，调用时在 request_summary 写明依据。
 没有调用工具时，不要声称已经拍摄、发送图片或换装。
 """
+    + CONTENT_BOUNDARY
+    + "\n"
+)
 # Turns where the tools refuse to act (e.g. the bot was not addressed).
 STATE_ONLY_NOTE = "本轮不能拍照或换装；不要声称已经拍摄、发送图片或换装。"
 
@@ -196,13 +212,18 @@ def validated_decision(text: str, *, allow_silent_refusal: bool = False) -> dict
     action = str(value.get("decision") or value.get("action") or "")
     if action not in {"photo", "scene", "edit", "state", "ask", "refuse", "chat", "skip"}:
         raise ValueError("角色决策类型无效")
-    reply = str(value.get("reply") or "").strip()[:1000]
+    from .common import aspect_ratio, without_emotion_tags
+
+    # Decision replies are sent directly, without other plugins' reply step.
+    said = str(value.get("reply") or "").strip()
+    reply = without_emotion_tags(said)[:1000]
     prompt = str(value.get("prompt") or "").strip()[:5000]
     if action in {"photo", "scene", "edit"} and not prompt:
         raise ValueError("角色同意拍摄但没有给出完整描述")
-    if action != "skip" and not (action == "refuse" and allow_silent_refusal) and not reply:
+    # A photo may go out without words when its caption was only an emotion tag.
+    wordless = said and action in {"photo", "scene", "edit"}
+    if action != "skip" and not (action == "refuse" and allow_silent_refusal) and not reply and not wordless:
         raise ValueError("角色决策缺少回复")
-    from .common import aspect_ratio
     from .companion import requirements
 
     return {

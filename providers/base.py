@@ -36,7 +36,7 @@ MAX_IMAGE_PIXELS = 36_000_000
 _IMAGE_INFO_CACHE: OrderedDict[bytes, tuple[str, str, tuple[int, int]]] = OrderedDict()
 _IMAGE_INFO_CACHE_SIZE = 64
 _IMAGE_INFO_LOCK = threading.Lock()
-CONTENT_REJECTED = "上游内容审核拒绝了这次画面，请换一种描述"
+CONTENT_REJECTED = "上游内容审核拒绝了这次画面，这张不能拍"
 # Refusals for content reasons, as OpenAI-compatible, Azure and Chinese relay
 # services word them. Matched only against the redacted error message and
 # code, never the raw body, which may echo the request.

@@ -69,6 +69,15 @@ def pending_request(env, text, reply, required=None, *, kind="photo", ttl=1800):
     }
 
 
+def visual_revision(session):
+    """Session revision without neutral saves.
+
+    It moves only when someone changes the look or the photo conditions, so an
+    unsent photo is still current while this number stays the same.
+    """
+    return int((session or {}).get("revision", 0)) - int((session or {}).get("neutral_saves", 0))
+
+
 def valid_pending(pending, env, now=None):
     return bool(
         pending
