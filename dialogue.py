@@ -162,6 +162,9 @@ class Dialogue:
             "style": persona.get("style_prompt"),
             "state": persona.get("state"),
             "last_image": session.get("last_image"),
+            **({"自拍当前活动（仅作背景）": env["chat_activity"],
+                "自拍规则": "自拍描述和配文按当前活动推断服装、姿势和场景，优先遵守用户明确要求和约定条件。日程推断只写入照片描述，不写入外观修改字段。"
+            } if env.get("chat_activity") else {}),
             "photo_records": photos,
             "pending_conditions": session.get("pending") or {},
             "changed_request": env.get("changed_request", False),

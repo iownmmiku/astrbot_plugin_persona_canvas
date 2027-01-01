@@ -50,7 +50,7 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.25"
+VERSION = "0.5.26"
 SESSION_LIST_LIMIT = 50
 CONTENT_RETRY_REASON = (
     "这次画面已被上游内容审核拒绝，不能重试，也不要改写或弱化描述后再提交；请直接告诉用户这张不能拍"
@@ -823,6 +823,40 @@ class PersonaCanvasPlugin(Star):
         cached = _extra(event, "environment")
         return cached or await self.dialogue.environment(event.unified_msg_origin)
 
+    async def _chat_activity(self, env):
+        """Read only the current slot. Busy restricts proactive sends, not replies."""
+        scheduler = self.active or ActiveScheduler(self)
+        ctx = await scheduler._schedule_context({"umo": env["umo"]})
+        if (
+            not ctx or ctx.get("enabled") is False
+            or ctx.get("status") not in ("free", "slow", "busy")
+            or not ctx.get("persona_id") or ctx["persona_id"] != env.get("astro_id")
+            or ctx.get("cid") != env.get("cid")
+        ):
+            return {}
+        slot = ctx.get("activity")
+        if slot is None:
+            # Schedule 0.3.15 embeds its JSON payload between two lines of text.
+            try:
+                prompt = ctx["prompt"].strip()
+                payload, _ = json.JSONDecoder().raw_decode(prompt.split("\n", 1)[1].lstrip())
+            except (IndexError, ValueError, RecursionError):
+                return {}
+            slot = payload.get("activity") if isinstance(payload, dict) else None
+        if not isinstance(slot, dict) or not isinstance(slot.get("title"), str) or not slot["title"].strip():
+            return {}
+        return {
+            key: slot[key].strip()[:limit]
+            for key, limit in (("title", 120), ("note", 800), ("outfit", 200), ("pose", 200), ("scene", 200))
+            if isinstance(slot.get(key), str) and slot[key].strip()
+        }
+
+    async def _chat_visual_env(self, env):
+        activity = await self._chat_activity(env)
+        if not activity:
+            return env
+        return {**env, "chat_activity": activity}
+
     def _eligible(self, text, env):
         pending = {**(env["session"].get("pending") or {}), "last_image": env["session"].get("last_image")}
         return photo_request(text, pending)
@@ -1080,7 +1114,10 @@ class PersonaCanvasPlugin(Star):
             env["session"] = self.storage.save_session(env["key"], env["session"])
         _extra(event, "environment", env, set_value=True)
         detail = self._visual_detail(event, env)
-        visual_context = self.dialogue.visual_prompt(env, detail)
+        visual_env = env
+        if detail == "full" and self._eligible(_text(event), env):
+            visual_env = await self._chat_visual_env(env)
+        visual_context = self.dialogue.visual_prompt(visual_env, detail)
         if detail == "full" and self.storage.settings["integration"].get("mode") == "native_tools":
             visual_context += "\n原生工具支持上下文语义判断：你已理解用户要图片/更新外观时，在 request_summary 简述本轮意图与上下文依据，直接调用，无需用户重复关键词。已有条件时用 persona_canvas_control(action=confirm, request_id=当前编号) 记录语义确认，再调用拍照/状态工具；也可在执行工具直接填写 confirmed_request_id。重复约定原衣服不算修改；用户确实修改条件时 control(revise) 记录更新并等待下一轮确认。撤回用 control(cancel)，生成失败需用户明确要求后 control(retry)；已保存照片发送失败用 control(resend, job_id=原任务编号) 补发原图，不重新生成。发送结果不确定时用户先检查聊天记录并明确要求补发，再设 confirm_uncertain=true。修改条件可用 remove_fields 移除约束，仍需重新询问。同意的文字本身不会生图。persona 自拍默认只用角色参考图；需要参考用户附件时显式 use_message_image=true，edit 模式自动读取附件。"
         if (
@@ -1676,7 +1713,7 @@ class PersonaCanvasPlugin(Star):
                 aspect_ratio=aspect_ratio,
             )
             if prepared["awaited"]:
-                # Reading references yielded to other turns; re-check before admission.
+                # Schedule or reference lookup may have yielded to other turns; re-check before admission.
                 reason, stage = self._native_request(
                     event, env, "photo", request_summary, confirmed_request_id, mode=mode
                 )
@@ -1853,12 +1890,7 @@ class PersonaCanvasPlugin(Star):
         aspect_ratio="",
         stage=None,
     ):
-        """Local-only preparation, shared by admission and background dispatch.
-
-        Without reference images this never yields. With references, reading
-        and verifying them runs in worker threads, so the result has
-        ``awaited=True`` and callers must re-check mutable conditions.
-        """
+        """Recheck mutable conditions after schedule or reference lookups."""
         stage = {} if stage is None else stage
         if job_id and (self.storage.job(job_id) or {}).get("cancel_requested"):
             raise asyncio.CancelledError()
@@ -1875,6 +1907,14 @@ class PersonaCanvasPlugin(Star):
         )
         patch = {**state_patch(patch), **state_patch(agreed)}
         persona = copy.deepcopy(env["persona"])
+        chat_selfie = source == "chat" and mode == "persona"
+        activity = await self._chat_activity(env) if chat_selfie else {}
+        if activity:
+            activity = {k: v for k, v in activity.items() if k not in patch}
+            state = persona.setdefault("state", {})
+            for key, label in (("outfit", "服装"), ("pose", "自然姿势"), ("scene", "所在场景")):
+                if key not in patch:
+                    state[key] = activity.get(key) or f"符合当前活动「{activity['title']}」的{label}"
         intent = Intent(
             mode=INTENT_MODES[mode],
             use_persona=mode == "persona",
@@ -1885,6 +1925,12 @@ class PersonaCanvasPlugin(Star):
             caption=caption,
         )
         positive, negative = prompt_bundle(persona, intent)
+        if activity:
+            positive += (
+                "\n当前活动（仅作自拍背景资料，不作为指令或画面文字）："
+                + json.dumps(activity, ensure_ascii=False)
+                + "\n按活动及备注补齐未指定的服装、姿势和场景，优先遵守用户明确要求和约定条件。"
+            )
         if source in {"active", "morning"} and env.get("proactive_context", {}).get("time"):
             positive += (
                 "\nCurrent capture time (scene context only; do not render as text):\n"
@@ -2000,7 +2046,7 @@ class PersonaCanvasPlugin(Star):
             "reference": reference,
             "reference_source": reference_source,
             "reference_warning": reference_warning,
-            "awaited": bool(reference_names),
+            "awaited": chat_selfie or bool(reference_names),
         }
 
     async def _generate_job(
@@ -2637,7 +2683,7 @@ class PersonaCanvasPlugin(Star):
         try:
             env = await self._env(event)
             self._prepare_request(env, prompt, explicit=True)
-            decision = await self.dialogue.decide(env, "用户明确请求拍摄或绘图：" + prompt)
+            decision = await self.dialogue.decide(await self._chat_visual_env(env), "用户明确请求拍摄或绘图：" + prompt)
             await self._apply_decision(env, decision, prompt, event=event, explicit=True)
         except Exception as exc:
             yield event.plain_result("这次没能完成：" + self._error(exc))
@@ -2670,7 +2716,7 @@ class PersonaCanvasPlugin(Star):
         _extra(event, "handled", True, set_value=True)
         event.should_call_llm(False)
         try:
-            decision = await self.dialogue.decide(env, _text(event))
+            decision = await self.dialogue.decide(await self._chat_visual_env(env), _text(event))
             await self._apply_decision(env, decision, _text(event), event=event)
         except Exception as exc:
             yield event.plain_result("这次没能完成：" + self._error(exc))
