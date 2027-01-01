@@ -50,7 +50,7 @@ from .storage import TARGET_MAX_IDLE_SEC, Storage
 from .webui_server import WebUI
 
 PLUGIN_NAME = "astrbot_plugin_persona_canvas"
-VERSION = "0.5.26"
+VERSION = "0.5.27"
 SESSION_LIST_LIMIT = 50
 CONTENT_RETRY_REASON = (
     "这次画面已被上游内容审核拒绝，不能重试，也不要改写或弱化描述后再提交；请直接告诉用户这张不能拍"
@@ -2191,6 +2191,24 @@ class PersonaCanvasPlugin(Star):
                     raise ValueError(reason)
                 if self.storage.job(job["id"]).get("cancel_requested"):
                     raise asyncio.CancelledError()
+                language = getattr(provider, "config", {}).get("prompt_language", "original")
+                if language in ("en", "zh"):
+                    failure_stage = "translation"
+                    uses_negative = provider.capabilities.negative_mode != "disabled"
+                    positive, translated_negative = await self.dialogue.translate_prompts(
+                        positive, negative if uses_negative else "", language, env["umo"],
+                        proactive=source in {"active", "morning"},
+                    )
+                    if uses_negative:
+                        negative = translated_negative
+                    self.moderation.check_content(positive)
+                    job = self.storage.update_job(job["id"], {"prompt": positive, "negative_prompt": negative})
+                    if job.get("cancel_requested"):
+                        raise asyncio.CancelledError()
+                    failure_stage = "quota"
+                    guard_reason = await self._delivery_guard(env=env, job=job)
+                    if guard_reason:
+                        raise ValueError(guard_reason)
                 if source in {"active", "morning"}:
                     budget = self.storage.reserve_budget("photos", self.storage.settings["proactive_budget"])
                     if not budget:
@@ -2810,6 +2828,11 @@ class PersonaCanvasPlugin(Star):
         effective = self._timeouts(provider, options)[2]
         started = time.monotonic()
         try:
+            language = getattr(provider, "config", {}).get("prompt_language", "original")
+            if language in ("en", "zh"):
+                self.moderation.check_content(prompt)
+                prompt, _ = await self.dialogue.translate_prompts(prompt, "", language, "")
+                self.moderation.check_content(prompt)
             result = await asyncio.wait_for(provider.generate(prompt, "", options=options), effective)
         except Exception as exc:
             reason = (
@@ -2992,6 +3015,7 @@ class PersonaCanvasPlugin(Star):
             "generation_path",
             "edit_path",
             "models_path",
+            "prompt_language",
             "connection_path",
             "connection_method",
             "prompt_field",
@@ -3012,6 +3036,8 @@ class PersonaCanvasPlugin(Star):
             "output_node",
         }
         patch = {k: v for k, v in body.items() if k in allowed and (k != "api_key" or v)}
+        if patch.get("prompt_language", "original") not in ("original", "en", "zh"):
+            raise ValueError("提示词语言请选择原文、英文或中文")
         if patch.get("kind", "openai") not in {"openai", "gemini", "novelai", "custom", "comfyui"}:
             raise ValueError("接口类型无效")
         if "extra_body" in patch and not isinstance(patch["extra_body"], dict):

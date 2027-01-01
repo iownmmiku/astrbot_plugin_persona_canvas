@@ -495,7 +495,15 @@
                       id="image-model-options"
                     ></datalist
                   ></label>
+                  <label>提示词语言
+                    <select id="v-prompt-language">
+                      <option value="original">原文（默认）</option>
+                      <option value="en">英文</option>
+                      <option value="zh">中文</option>
+                    </select>
+                  </label>
                   <label>请求超时（秒）<input id="v-timeout" type="number" min="5" max="600" value="180" /></label>
+                  <p class="hint-text full">选择英文或中文后，需转换的绘图提示词会发送给配置的聊天模型，可能产生额外费用。正负提示词分别处理，聊天语言不变。</p>
                   <p class="hint-text full" id="v-timeout-summary"></p>
                 </div>
               </fieldset>

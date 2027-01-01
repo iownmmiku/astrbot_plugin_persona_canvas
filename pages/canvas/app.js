@@ -928,6 +928,7 @@ function fillProvider(p) {
     ["v-models-response", "models_response_path"],
   ])
     set(id, p[key]);
+  set("v-prompt-language", p.prompt_language || "original");
   set("v-reference-format", p.reference_format || "data_url");
   set("v-supported-sizes", Array.isArray(p.supported_sizes) ? p.supported_sizes.join("\n") : p.supported_sizes || "");
   setCheck("v-seed", p.supports_seed);
@@ -976,6 +977,7 @@ function readProvider() {
     kind,
     endpoint: value("v-endpoint"),
     model: value("v-model"),
+    prompt_language: value("v-prompt-language"),
     api_key: value("v-key"),
     auth_header: value("v-header"),
     auth_prefix: $("v-prefix").value,

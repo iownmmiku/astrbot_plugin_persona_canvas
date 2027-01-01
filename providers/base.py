@@ -643,7 +643,8 @@ class ImageProvider:
             if key in options["_explicit"] and key in options and not supported:
                 raise ProviderError(f"当前接口不支持参数：{key}")
         if negative and self.capabilities.negative_mode == "natural_language":
-            prompt = f"{prompt.strip()}\n\nAvoid these visual elements and defects: {str(negative).strip()}"
+            prefix = "避免以下视觉元素和缺陷：" if self.config.get("prompt_language") == "zh" else "Avoid these visual elements and defects: "
+            prompt = f"{prompt.strip()}\n\n{prefix}{str(negative).strip()}"
         return prompt.strip(), options
 
     def preflight(
